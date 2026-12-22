@@ -40,26 +40,27 @@ if (bar) setupPlayer(bar);
 function setupPlayer(bar) {
   const tracks = [...document.querySelectorAll("[data-track]")];
   const seek = $("seek");
-  const room = () => Math.max(1, root.scrollHeight - innerHeight);
+  let extent = 1;
+  let stops = [];
   const jump = (top) => scrollTo({ top, behavior: "instant" });
   // Center short sections above the controls. Use the same stops in both
   // directions so a tall viewport doesn't skip a section on the way back.
-  const stop = (index) => {
-    const { top, height } = tracks[index].getBoundingClientRect();
+  const stop = (section, index) => {
+    const { top, height } = section.getBoundingClientRect();
     const inset = Math.max(32, (innerHeight - bar.offsetHeight - height) / 2);
-    const limit = room() - (tracks.length - index - 1) * 32;
+    const limit = extent - (tracks.length - index - 1) * 32;
     return Math.max(0, Math.min(limit, scrollY + top - inset));
   };
   const current = () => {
-    if (scrollY >= room() - 2) return tracks.length - 1;
-    const next = tracks.findIndex((_, i) => stop(i) > scrollY + 2);
+    if (scrollY >= extent - 2) return tracks.length - 1;
+    const next = stops.findIndex(y => y > scrollY + 2);
     if (next < 0) return tracks.length - 1;
     const previous = Math.max(0, next - 1);
-    return scrollY < (stop(previous) + stop(next)) / 2 ? previous : next;
+    return scrollY < (stops[previous] + stops[next]) / 2 ? previous : next;
   };
 
   const sync = () => {
-    const progress = Math.min(1, Math.max(0, scrollY / room()));
+    const progress = Math.min(1, Math.max(0, scrollY / extent));
     root.style.setProperty("--progress", progress);
     if (document.activeElement !== seek || !seek.matches(":active")) seek.value = Math.round(progress * 1000);
     const name = tracks[current()].dataset.track;
@@ -74,7 +75,12 @@ function setupPlayer(bar) {
     requestAnimationFrame(() => { queued = false; sync(); });
   };
   addEventListener("scroll", queue, { passive: true });
-  addEventListener("resize", queue);
+  const measure = () => {
+    extent = Math.max(1, root.scrollHeight - innerHeight);
+    stops = tracks.map(stop);
+    queue();
+  };
+  addEventListener("resize", measure);
 
   let playing = false;
   let frame;
@@ -87,7 +93,7 @@ function setupPlayer(bar) {
   const PIXELS_PER_SECOND = 170;
   const start = () => {
     if (still.matches) return;
-    if (scrollY >= room() - 2) jump(0);
+    if (scrollY >= extent - 2) jump(0);
     setPlaying(true);
     let at = scrollY;
     let last = performance.now();
@@ -96,7 +102,7 @@ function setupPlayer(bar) {
       at += ((time - last) / 1000) * PIXELS_PER_SECOND;
       last = time;
       jump(at);
-      if (at >= room()) setPlaying(false);
+      if (at >= extent) setPlaying(false);
       else frame = requestAnimationFrame(step);
     };
     frame = requestAnimationFrame(step);
@@ -111,17 +117,27 @@ function setupPlayer(bar) {
   const go = (step) => {
     setPlaying(false);
     const target = Math.min(tracks.length - 1, Math.max(0, current() + step));
-    scrollTo({ top: stop(target), behavior: still.matches ? "instant" : "smooth" });
+    scrollTo({ top: stops[target], behavior: still.matches ? "instant" : "smooth" });
   };
   $("prev").addEventListener("click", () => go(-1));
   $("next").addEventListener("click", () => go(1));
   seek.addEventListener("input", () => {
     setPlaying(false);
-    jump((seek.value / 1000) * room());
+    jump((seek.value / 1000) * extent);
   });
 
   still.addEventListener("change", () => setPlaying(false));
-  new ResizeObserver(queue).observe(document.body);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) setPlaying(false);
+  });
   bar.hidden = false;
-  sync();
+  const observer = new ResizeObserver(measure);
+  observer.observe(document.body);
+  tracks.forEach(section => observer.observe(section));
+
+  const highlight = new IntersectionObserver(entries => {
+    for (const entry of entries) entry.target.classList.toggle("away", !entry.isIntersecting);
+  }, { rootMargin: "-100px 0px -160px" });
+  document.querySelectorAll(".block h2").forEach(heading => highlight.observe(heading));
+  measure();
 }

@@ -55,6 +55,7 @@
 </script>
 <meta name="theme-color" content="#191919">
 <script src="app.js" type="module"></script>
+<script src="previews.js" type="module"></script>
 </head>
 <body class="home">
 <section class="hero" data-track="Overview">
@@ -69,7 +70,11 @@
   <div class="now-playing wrap">
     <img class="cover" src="covers/record.webp" width="960" height="960" fetchpriority="high" alt="A turntable playing a red vinyl record">
     <div class="sung">
-      <h1><span class="line">Lossless</span> <span class="line">Apple Music</span> <span class="line">for Linux</span></h1>
+      <h1>
+        <span class="line"><span class="w">Lossless</span></span>
+        <span class="line"><span class="w" style="--i:1">Apple</span> <span class="w" style="--i:2">Music</span></span>
+        <span class="line"><span class="w" style="--i:3">for</span> <span class="w" style="--i:4">Linux</span></span>
+      </h1>
       <p class="lede">Lyra plays Apple Music through PipeWire at up to <span class="nowrap">24-bit/192 kHz</span>. The app is free and open source.</p>
       <div class="actions">
         <a class="button" href="#install">Install Lyra</a>
@@ -83,44 +88,93 @@
 <section class="wrap block library" data-track="Library">
   <div class="intro">
     <h2>Your Apple Music library</h2>
-    <p>Press <kbd>Ctrl+F</kbd> to find a song. Use Play Next to queue it, or drag tracks to reorder a playlist.</p>
+    <p>Your saved albums, playlists and favorite songs are ready when you sign in. You can queue a song without interrupting the one playing.</p>
   </div>
   <picture>
     <source media="(prefers-color-scheme: light)" srcset="images/home-light.webp">
     <img class="shot" src="images/home-dark.webp" width="2560" height="1656" alt="Lyra's sample library with playlists on the left and lyrics beside the albums">
   </picture>
 </section>
-<section class="wrap block feature rates" data-track="Audio quality">
+<section class="wrap block lines" data-track="Lyrics">
+  <div class="intro">
+    <h2>Synced lyrics</h2>
+    <p>Lyra highlights each word as you listen. Pick a line to replay it or lower the vocals with <span class="nowrap">Sing-Along (Beta)</span>.</p>
+  </div>
+  <img id="lyrics-still" class="shot" src="images/now-playing.webp" width="2560" height="1656" loading="lazy" alt="Full-screen lyrics with the current line highlighted and the Sing-Along (Beta) vocal slider open">
+  <div class="preview" role="group" aria-label="Silent lyrics preview" hidden>
+    <div class="record">
+      <img src="covers/record.webp" width="960" height="960" alt="">
+      <div class="song">
+        <strong>Halo</strong>
+        <span>Neon Tides · Midnight Arcade</span>
+        <small><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9h4l5-4v14l-5-4H3zM16 10l5 5m0-5-5 5"/></svg>Silent preview</small>
+      </div>
+      <div class="transport">
+        <button type="button" id="lyrics-play" aria-label="Play lyrics preview">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path class="i-play" d="M6 4v16l14-8z"/><path class="i-pause" d="M5 4h5v16H5zM14 4h5v16h-5z"/></svg>
+        </button>
+        <span id="elapsed" aria-hidden="true">0:17</span>
+        <input id="lyrics-seek" type="range" min="0" max="44" value="17.6" step="0.1" aria-label="Lyrics preview position">
+        <span aria-hidden="true">0:44</span>
+      </div>
+    </div>
+    <div class="lyrics-window">
+      <div class="verses" role="group" aria-label="Jump to a lyric" aria-describedby="lyrics-help">
+        <button type="button">City lights in the rearview</button>
+        <button type="button">We were electric, we were new</button>
+        <button type="button" aria-label="Instrumental break">•••</button>
+        <button type="button">Hold the signal, hold it close</button>
+        <button type="button">Every frequency we chose</button>
+        <button type="button">Across the bridge before the dawn</button>
+        <button type="button">Static fading on the lawn</button>
+        <button type="button">Leave the tape running till it clears</button>
+        <button type="button">Nothing left to keep us here</button>
+        <button type="button">Through the glass the harbour wakes</button>
+        <button type="button">Quiet water as it breaks</button>
+      </div>
+    </div>
+    <span id="lyrics-help" hidden>Use the up and down arrow keys to move between lines.</span>
+  </div>
+</section>
+<section class="wrap block feature rates" data-track="Sound">
   <div>
     <h2>Lossless playback</h2>
-    <p>Click the format label in the playback bar to see the codec, bit depth and sample rate. You can switch to Hi-Res Lossless there too.</p>
+    <p>Lyra shows the bit depth and sample rate as you listen. You can switch to Hi-Res Lossless from the playback bar.</p>
     <p><a href="apple-music-lossless-linux/">Check the sample rate at your DAC</a></p>
+    <h2>10-band equalizer</h2>
+    <p>You can bring out the vocals or turn up the bass. Lyra has presets for both, and you can adjust each band.</p>
   </div>
-  <img class="shot" src="images/sound.webp" width="2560" height="1096" loading="lazy" alt="Lyra showing a 24-bit/192 kHz ALAC stream and the 10-band equalizer">
-</section>
-<section class="wrap block feature lines" data-track="Lyrics">
-  <div>
-    <h2>Synced lyrics</h2>
-    <p>Press <kbd>L</kbd> to see lyrics beside your library or <kbd>F</kbd> to go full screen. Lyra highlights each word as you listen.</p>
-    <p>Sing-Along (Beta) lets you turn down the vocals on stereo tracks.</p>
+  <img id="sound-still" class="shot" src="images/sound.webp" width="2560" height="1096" loading="lazy" alt="Lyra showing a 24-bit/192 kHz ALAC stream and the 10-band equalizer">
+  <div class="eq" role="group" aria-label="Equalizer preview" hidden>
+    <div class="eq-toolbar">
+      <label for="preset">Preset</label>
+      <select id="preset"></select>
+      <button type="button" id="reset">Reset</button>
+    </div>
+    <div class="bands">
+      <svg viewBox="0 0 1000 240" preserveAspectRatio="none" aria-hidden="true">
+        <path d="M0 120H1000" class="zero"/>
+        <path id="curve"/>
+      </svg>
+    </div>
+    <div class="eq-note">Silent preview <span>Gain in dB</span></div>
   </div>
-  <img class="shot" src="images/now-playing.webp" width="2560" height="1656" loading="lazy" alt="Full-screen lyrics with the current line highlighted and the Sing-Along (Beta) vocal slider open">
 </section>
 <section class="wrap block duo" data-track="Controls" aria-label="Other ways to play music">
   <div>
     <h2>MiniPlayer</h2>
-    <p>Press <kbd>Ctrl+Alt+M</kbd> to open the MiniPlayer. Choose a square or a narrow bar, with or without lyrics.</p>
+    <p>Keep playback controls and lyrics in a small window while you work. <kbd>Ctrl+Alt+M</kbd> switches to the MiniPlayer.</p>
     <img class="shot" src="images/miniplayer.webp" width="2560" height="1340" loading="lazy" alt="Both MiniPlayer layouts and the lyrics panel below the square player">
   </div>
   <div>
     <h2>Terminal controls</h2>
-    <p>Run <code>lyra-cli next</code> to skip a song in the desktop app. To play music in the terminal (Beta), run <code>lyra-cli tui</code>.</p>
+    <p>Your scripts can control the desktop app. To play music directly in the terminal (Beta), run <code>lyra-cli tui</code>.</p>
     <img class="shot" src="images/terminal.webp" width="2560" height="1300" loading="lazy" alt="The terminal player (Beta) showing a track list and keyboard shortcuts">
   </div>
 </section>
 <section class="wrap block" data-track="Appearance">
   <h2>Color themes</h2>
-  <p>Lyra can follow your desktop theme or use one of seven built-in palettes. You can also set your own accent color.</p>
+  <p>Lyra can match your desktop or use one of seven built-in themes. You can set the accent color separately.</p>
   <div class="themes">
     <div class="picker" role="group" aria-label="Preview a Lyra theme" hidden>
       <button type="button" class="theme" data-theme-name="" aria-pressed="true">System default</button>
@@ -199,7 +253,7 @@
 </footer>
 <div class="playbar" role="group" aria-label="Page navigation" hidden>
   <img class="thumb" src="covers/record-small.webp" width="44" height="44" alt="">
-  <div class="title"><b id="track">Overview</b><span>Lyra for Linux</span></div>
+  <div class="title"><b id="track">Overview</b><span>Page controls</span></div>
   <div class="keys">
     <button type="button" id="prev" aria-label="Go to the previous section"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6v12L3 12zM21 6v12l-9-6z"/></svg></button>
     <button type="button" id="play" aria-label="Start auto-scroll"><svg viewBox="0 0 24 24" aria-hidden="true"><path class="i-play" d="M7 4v16l13-8z"/><path class="i-pause" d="M6 4h4v16H6zM14 4h4v16h-4z"/></svg></button>

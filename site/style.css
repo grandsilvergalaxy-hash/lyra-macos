@@ -73,10 +73,20 @@ button:hover, .button:hover { text-decoration: underline; text-underline-offset:
 }
 .cover { display: block; width: 100%; height: auto; border-radius: 14px; box-shadow: 0 20px 44px rgb(0 0 0 / 0.32); }
 .sung h1 { font-size: min(6.1vw, 5.1rem); line-height: 1.04; }
-.sung .line { display: block; animation: sing 0.55s ease-out backwards; }
-.sung .line:nth-child(2) { animation-delay: 0.36s; }
-.sung .line:nth-child(3) { animation-delay: 0.72s; }
-@keyframes sing { from { color: #aaa; } to { color: #fff; } }
+.sung .line { display: block; }
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  .sung .w {
+    display: inline-block;
+    color: #999; -webkit-text-fill-color: transparent;
+    background: linear-gradient(90deg, #fff 44%, #999 56%) 0 0 / 230% 100%;
+    background-clip: text;
+    animation: sing 0.6s linear backwards;
+    animation-delay: calc(0.32s + var(--i, 0) * 0.49s);
+  }
+  @keyframes sing { from { background-position: 100% 0; } to { background-position: 0 0; } }
+  .block h2 { transition: opacity 0.45s; }
+  .block h2.away { opacity: 0.72; }
+}
 .lede { max-width: 31rem; margin-top: 1.5rem; font-size: 1.15rem; line-height: 1.5; }
 .nowrap { white-space: nowrap; }
 .actions { flex-wrap: wrap; gap: 1rem 1.4rem; margin-top: 1.8rem; font-size: 1rem; }
@@ -88,15 +98,15 @@ button:hover, .button:hover { text-decoration: underline; text-underline-offset:
 .block { padding-block: clamp(2.5rem, 5vw, 4.5rem); }
 .block + .block { border-top: 1px solid var(--line); }
 .library { padding-bottom: 1rem; }
-.library .intro, .feature, .duo, .install, .faq {
+.block .intro, .feature, .duo, .install, .faq {
   display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
   gap: clamp(2rem, 5vw, 4rem);
 }
-.library .intro { grid-template-columns: 1fr 1fr; align-items: center; margin-bottom: 1rem; }
-.library .intro p { margin: 0; }
+.block .intro { grid-template-columns: 1fr 1fr; align-items: center; margin-bottom: 1rem; }
+.lines .intro { margin-bottom: 2rem; }
+.block .intro p { margin: 0; }
 .feature { align-items: center; }
-.lines { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); }
-.lines img { grid-area: 1 / 1; }
+.feature p + h2 { margin-top: 2.5rem; }
 .duo { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .duo img { margin-top: 1rem; }
 /* Screenshots have transparent margins for their window shadows. */
@@ -142,6 +152,113 @@ footer nav { flex-wrap: wrap; gap: 0.75rem 1.25rem; }
 .mini img { width: 2.4rem; height: 2.4rem; border-radius: 6px; }
 .mini em { flex: 1; height: 4px; border-radius: 2px; background: linear-gradient(90deg, var(--button) 38%, var(--line) 38%); }
 .mini small { color: var(--quiet); }
+
+/* Now Playing preview. The artwork also supplies the backdrop. */
+.preview {
+  --red: #fff; color-scheme: dark;
+  display: grid; grid-template-columns: minmax(0, 34%) minmax(0, 1fr);
+  gap: 7%; align-items: center; padding: 2.5% 6%;
+  color: #fff; background: #3a3535 url(covers/record-blur.webp) center / cover;
+  background-blend-mode: multiply; border-radius: 1.25rem;
+}
+.record > img { display: block; width: 100%; height: auto; border-radius: 0.85rem; }
+.song { display: grid; line-height: 1.4; margin-top: 1rem; gap: 0.15rem; }
+.song strong { font-size: 1.3rem; letter-spacing: -0.02em; }
+.song span { color: #e1dddd; font-size: 0.95rem; }
+.song small { display: flex; align-items: center; gap: 0.35rem; color: #cdcaca; font-size: 0.82rem; margin-top: 0.25rem; }
+.song svg { width: 1rem; fill: none; stroke: currentColor; stroke-width: 2; stroke-linejoin: round; }
+.transport { display: flex; gap: 0.65rem; align-items: center; margin-top: 0.85rem; font-size: 0.8rem; font-variant-numeric: tabular-nums; }
+#lyrics-play { color: white; background: none; padding: 0.65rem; margin-left: -0.65rem; }
+#lyrics-play:hover { background: rgb(255 255 255 / 0.12); }
+#lyrics-play svg { display: block; width: 1.55rem; fill: currentColor; }
+#lyrics-seek { flex: 1; min-width: 0; margin: 0; height: 2.5rem; accent-color: white; cursor: pointer; }
+.lyrics-window {
+  position: relative; height: clamp(26rem, 43vw, 34rem);
+  overflow: clip; mask-image: linear-gradient(transparent, black 4%, black 96%, transparent);
+}
+.verses { position: absolute; top: 36%; width: 100%; }
+.verses button {
+  display: block; text-align: left; width: 100%; padding: 0.46em 0.25em;
+  min-height: 2.75rem; white-space: normal; color: white; background: none;
+  font-size: clamp(1.25rem, 2.2vw, 1.75rem); font-weight: 630; letter-spacing: -0.025em;
+  opacity: 0.64; transition: opacity 0.4s; outline-offset: -2px;
+}
+.verses [aria-current], .verses button:focus-visible { opacity: 1; }
+.verses [aria-label] { letter-spacing: 0.14em; }
+@media (hover: hover) {
+  .verses button:hover { opacity: 1; text-decoration: none; background: rgb(255 255 255 / 0.07); }
+}
+@media (forced-colors: none) {
+  .verses [aria-current] span {
+    color: #adabab; -webkit-text-fill-color: transparent; background: linear-gradient(90deg, white 45%, #adabab 55%) 0 0 / 230% 100%;
+    background-clip: text;
+  }
+}
+.verses span { display: inline-block; }
+@media (forced-colors: active) {
+  .verses [aria-current] { text-decoration: underline; }
+  .bands input { appearance: auto; }
+}
+
+/* Ten native vertical range inputs sit over the gain curve. */
+.eq {
+  border-radius: 1rem; padding: clamp(1rem, 2vw, 1.6rem); min-width: 0;
+  background: var(--panel); font-size: 0.925rem;
+}
+.eq-toolbar, .eq-note { display: flex; align-items: center; gap: 0.75rem; }
+.eq-toolbar select, #reset {
+  font: inherit; font-weight: 550; background: var(--page); color: var(--ink);
+  padding: 0.55rem 0.8rem; border-radius: 0.5rem; border: 1px solid var(--line); cursor: pointer;
+}
+.eq-toolbar select { min-width: 0; flex: 1; max-width: 14rem; }
+#reset { margin-left: auto; }
+.bands {
+  --height: 10.5rem; --knob: 1rem;
+  position: relative; display: grid; grid-template-columns: repeat(10, minmax(0, 1fr)); margin-block: 1.75rem 1.25rem;
+  font-variant-numeric: tabular-nums; font-size: 0.8rem;
+}
+.bands svg { position: absolute; inset: calc(var(--knob) / 2) 0 auto; width: 100%; height: calc(var(--height) - var(--knob)); pointer-events: none; }
+.bands path { stroke: var(--red); vector-effect: non-scaling-stroke; stroke-width: 2.5; fill: none; }
+.bands .zero { stroke: var(--quiet); opacity: 0.4; stroke-width: 1; }
+.bands label { display: grid; justify-items: center; position: relative; }
+.bands input {
+  appearance: none; writing-mode: vertical-lr; direction: rtl; margin: 0 0 0.5rem;
+  width: 100%; height: var(--height); cursor: ns-resize; touch-action: pan-x pinch-zoom;
+  background: linear-gradient(var(--quiet),var(--quiet)) center / 2px 100% no-repeat;
+}
+.bands input::-webkit-slider-thumb {
+  appearance: none; width: var(--knob); height: var(--knob); border-radius: 50%;
+  background: var(--ink); box-shadow: 0 1px 4px #0003; border: 1px solid var(--page);
+}
+.bands input::-moz-range-thumb {
+  width: var(--knob); height: var(--knob); border-radius: 50%;
+  background: var(--ink); box-shadow: 0 1px 4px #0003; border: 1px solid var(--page);
+}
+.bands b { font-weight: 500; color: var(--quiet); }
+.bands label:focus-within b { color: var(--ink); font-weight: 700; }
+.eq-note { justify-content: space-between; color: var(--quiet); font-size: 0.82rem; }
+@media (max-width: 56rem) {
+  .preview { padding: 1.5rem; gap: 4%; }
+  .eq { padding: 0.85rem; }
+  .bands { font-size: 0.7rem; }
+}
+@media (max-width: 46rem) {
+  .preview { grid-template-columns: minmax(0, 1fr); gap: 0.5rem; padding: 1.25rem; }
+  .record { display: grid; grid-template-columns: 5rem minmax(0, 1fr); gap: 0.75rem; align-items: center; }
+  .song { margin: 0; gap: 0; }
+  .song span { font-size: 0.82rem; }
+  .transport { grid-column: 1 / -1; margin: 0; }
+  .lyrics-window { height: 20rem; }
+  .verses { top: 42%; }
+  .verses button { font-size: clamp(1.06rem, 4.55vw, 1.4rem); }
+  .eq-toolbar { font-size: 0.85rem; }
+}
+@media (max-width: 23rem) {
+  .preview { padding: 1rem; }
+  .bands { font-size: 0.64rem; letter-spacing: -0.04em; }
+  .eq-toolbar { gap: 0.4rem; }
+  .eq-toolbar select, #reset { padding-inline: 0.4rem; }
+}
 
 /* The page's own playback bar, after Lyra's floating one. */
 .playbar { position: fixed; z-index: 5; left: 50%; bottom: 1rem; translate: -50% 0; width: min(58rem, 100% - 2rem); display: flex; align-items: center; gap: 1rem; padding: 0.6rem 0.7rem;
@@ -198,7 +315,7 @@ th:first-child { padding-right: 1.25rem; }
   .actions .button { padding-inline: 1rem; }
 }
 @media (max-width: 46rem) {
-  .now-playing, .library .intro, .feature, .duo, .install, .faq {
+  .now-playing, .block .intro, .feature, .duo, .install, .faq {
     grid-template-columns: minmax(0, 1fr); gap: 1.25rem;
   }
   .now-playing { align-content: center; padding-block: 0.5rem 7rem; }
@@ -207,8 +324,7 @@ th:first-child { padding-right: 1.25rem; }
   .lede { margin-top: 1rem; font-size: 1rem; }
   .actions { margin-top: 1.2rem; }
   .alt { margin-top: 0.75rem; }
-  .lines img { grid-area: auto; }
-  .library .intro { margin-bottom: 1.25rem; }
+  .block .intro { margin-bottom: 1.25rem; }
   .duo { gap: 2.5rem; }
   .mock { grid-template-columns: minmax(0, 1fr); gap: 1rem; }
   .mock .body { padding: 0.25rem; }
