@@ -166,6 +166,10 @@ impl Track {
         .min()
     }
 
+    pub fn is_expired(&self) -> bool {
+        self.url_expiry().is_some_and(|at| at <= SystemTime::now())
+    }
+
     /// Catalog → master playlist → ALAC or AAC variant → media playlist.
     /// [`Want::Alac`] on a song without lossless is [`Error::Unavailable`]; ask
     /// again with [`Want::Aac`] to fall back.

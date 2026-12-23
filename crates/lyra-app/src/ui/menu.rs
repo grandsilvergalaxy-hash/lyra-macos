@@ -358,6 +358,49 @@ fn tracks_for(s: &Lyra, target: &MenuTarget) -> Vec<Track> {
     }
 }
 
+/// Runs `then` with the target's songs. A card or row knows only the album or playlist it stands
+/// for, so the songs of one that was never opened are loaded first.
+fn with_tracks(
+    s: &mut Lyra,
+    target: &MenuTarget,
+    then: impl FnOnce(&mut Lyra, Vec<Track>) + Send + 'static,
+) {
+    let tracks = tracks_for(s, target);
+    let (album, id) = match target {
+        MenuTarget::Album(id) => (true, id.clone()),
+        MenuTarget::Playlist(id) => (false, id.clone()),
+        _ => return then(s, tracks),
+    };
+    if !tracks.is_empty() {
+        return then(s, tracks);
+    }
+    let epoch = s.catalog_gen;
+    s.spawn(
+        "menu songs",
+        move |be| {
+            if album {
+                be.catalog.album(&id).map(|a| (id, a.tracks))
+            } else {
+                be.catalog.playlist(&id).map(|p| (id, p.tracks))
+            }
+        },
+        move |s, loaded| {
+            match loaded {
+                _ if epoch != s.catalog_gen => return false,
+                Ok((id, tracks)) => {
+                    let tracks = match s.track_order.get(&id) {
+                        Some(order) => crate::app::apply_track_order(tracks, order),
+                        None => tracks,
+                    };
+                    then(s, tracks);
+                }
+                Err(e) => s.show_error_toast(e.to_string()),
+            }
+            true
+        },
+    );
+}
+
 /// Carries out the picked line.
 pub fn run(s: &mut Lyra, tx: &mut Tx, target: &MenuTarget, id: &str) {
     match (id, target) {
@@ -400,8 +443,8 @@ pub fn run(s: &mut Lyra, tx: &mut Tx, target: &MenuTarget, id: &str) {
                 s.open_track_artist(&tr);
             }
         }
-        ("next", _) => s.play_next(tracks_for(s, target)),
-        ("last", _) => s.play_last(tracks_for(s, target)),
+        ("next", _) => with_tracks(s, target, Lyra::play_next),
+        ("last", _) => with_tracks(s, target, Lyra::play_last),
         ("play", MenuTarget::Album(a)) => s.play_album(a, Start::Play),
         ("shuffle", MenuTarget::Album(a)) => s.play_album(a, Start::Shuffle),
         ("play", MenuTarget::Playlist(p)) => s.play_playlist(p, Start::Play),
@@ -461,15 +504,16 @@ pub fn run(s: &mut Lyra, tx: &mut Tx, target: &MenuTarget, id: &str) {
                 .as_ref()
                 .map(|menu| menu.anchor.clone())
                 .unwrap_or_default();
-            s.open_add_playlist(anchor, tracks_for(s, target));
+            with_tracks(s, target, |s, tracks| s.open_add_playlist(anchor, tracks));
         }
-        ("add-new", target) => s.open_new_playlist(tracks_for(s, target)),
+        ("add-new", target) => with_tracks(s, target, Lyra::open_new_playlist),
         (id, target) if id.starts_with("add:") => {
             let pid = id["add:".len()..].to_string();
-            let tracks = tracks_for(s, target);
             s.menu = None;
             s.add_playlist = None;
-            s.add_tracks_to_playlist(&pid, tracks);
+            with_tracks(s, target, move |s, tracks| {
+                s.add_tracks_to_playlist(&pid, tracks);
+            });
         }
         _ => {}
     }
@@ -905,6 +949,26 @@ mod tests {
                 _ => None,
             })
             .expect("menu item should exist")
+    }
+
+    #[test]
+    fn play_next_loads_an_album_or_playlist_that_was_never_opened() {
+        let mut s = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        s.sync = true;
+        s.play_album("album-0", Start::Play);
+        let playlist = s.be.catalog.library_playlists().unwrap()[0].id.clone();
+        for target in [
+            MenuTarget::Album("album-1".into()),
+            MenuTarget::Playlist(playlist),
+        ] {
+            assert!(tracks_for(&s, &target).is_empty());
+            let before = s.queue.upcoming(1000).len();
+            with_tracks(&mut s, &target, Lyra::play_next);
+            assert!(
+                s.queue.upcoming(1000).len() > before,
+                "{target:?} was not queued"
+            );
+        }
     }
 
     #[test]

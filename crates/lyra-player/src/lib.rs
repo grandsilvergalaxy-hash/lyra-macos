@@ -1686,10 +1686,10 @@ fn open_with_refresh<T>(
     mut open: impl FnMut(Renditions) -> Option<lyra_stream::Result<T>>,
 ) -> Option<Result<T>> {
     let desired = renditions.desired;
-    let expiry = renditions.track.url_expiry();
+    let expired = renditions.track.is_expired();
     let resolver = match replay {
         // Its opening may still be cached, so the stream would start and then die.
-        Some(resolver) if expiry.is_some_and(|at| at <= SystemTime::now()) => resolver,
+        Some(resolver) if expired => resolver,
         replay => match (replay, open(renditions)?) {
             (Some(resolver), Err(e)) if e.is_url_rejected() => resolver,
             (_, result) => return Some(result.map_err(stream_err)),
@@ -3407,6 +3407,27 @@ mod tests {
         assert!(!keys.is_cancelled());
         drop(head);
         assert!(keys.is_cancelled());
+    }
+
+    #[test]
+    fn an_opening_whose_address_expired_is_not_used() {
+        let mut track = file_track();
+        track.media.as_mut().unwrap().file_url += "?exp=1000";
+        let media = track.media.as_ref().unwrap();
+        let download = Download::start_media(lyra_stream::agent(), media, 0, 64 * 1024).unwrap();
+        let prefetched = Mutex::new(Prefetched {
+            head: Some(prebuffer::Head {
+                id: "1".into(),
+                desired: HIGH_PREF,
+                want: Want::Aac,
+                renditions: Renditions::new(HIGH_PREF, Want::Aac, track.clone()),
+                track,
+                download,
+                warmup: None,
+            }),
+            ..Default::default()
+        });
+        assert!(prebuffer::take_head(&prefetched, "1", HIGH_PREF).is_none());
     }
 
     #[test]

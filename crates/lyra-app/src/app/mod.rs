@@ -451,7 +451,7 @@ pub struct Lyra {
     last_prefetched_ids: Vec<String>,
     /// Bumped when the Apple account changes. In-flight catalog calls carry the old
     /// value and their results are dropped.
-    catalog_gen: u64,
+    pub(crate) catalog_gen: u64,
     /// Session expiry is applied once. A following 401 must not sign out again.
     session_expired: bool,
     /// Consecutive `status()` failures for the current `play_seq`.
