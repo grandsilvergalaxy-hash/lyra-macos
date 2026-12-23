@@ -2182,6 +2182,7 @@ version = "0.6.2"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
+ "ureq",
 ]
 
 [[package]]

@@ -4,6 +4,7 @@
 //! A small hand-rolled parser: only the tags this pipeline needs are read,
 //! unknown tags and comments are skipped, malformed input is an error.
 
+use lyra_core::net::ask;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -455,7 +456,7 @@ fn fetch(agent: &ureq::Agent, url: &str) -> Result<(Url, String)> {
 }
 
 fn fetch_once(agent: &ureq::Agent, base: &Url) -> Result<(Url, String)> {
-    let mut response = agent.get(base.as_str()).call()?;
+    let mut response = ask(crate::MAX_IDLE, || agent.get(base.as_str()).call())?;
     let status = response.status().as_u16();
     if status != 200 {
         return Err(Error::Status(status));

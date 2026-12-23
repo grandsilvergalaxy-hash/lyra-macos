@@ -5,6 +5,8 @@ use std::{
     io::{self, Cursor, Read, Seek, SeekFrom},
 };
 
+use lyra_core::net::ask;
+
 use crate::{
     Error, Result,
     cache::{Asset, Writer},
@@ -135,18 +137,21 @@ impl Source {
             (Some(stop), Some(next)) => Some(stop.min(next)),
             (stop, None) | (None, stop) => stop,
         };
-        let mut request = agent.get(&self.url).header("Accept-Encoding", "identity");
-        if plain_file {
-            request = request.header("User-Agent", crate::catalog::USER_AGENT);
-        }
-        if !sequential {
-            if let Some(end) = stop {
-                request = request.header("Range", format!("bytes={at}-{}", end - 1));
-            } else if at > 0 {
-                request = request.header("Range", format!("bytes={at}-"));
+        let range = match stop {
+            _ if sequential => None,
+            Some(end) => Some(format!("bytes={at}-{}", end - 1)),
+            None => (at > 0).then(|| format!("bytes={at}-")),
+        };
+        let response = ask(crate::MAX_MEDIA_IDLE, || {
+            let mut request = agent.get(&self.url).header("Accept-Encoding", "identity");
+            if plain_file {
+                request = request.header("User-Agent", crate::catalog::USER_AGENT);
             }
-        }
-        let response = request.call()?;
+            if let Some(range) = &range {
+                request = request.header("Range", range);
+            }
+            request.call()
+        })?;
         let headers = response.headers();
         let length = headers
             .get("content-length")

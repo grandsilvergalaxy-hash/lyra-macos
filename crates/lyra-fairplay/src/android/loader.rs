@@ -170,7 +170,8 @@ unsafe fn export<T: Copy>(lib: &Library, name: &[u8]) -> Result<T, String> {
 
 /// libhybris asks this first for every symbol an Android library imports. Two libc
 /// functions Apple's libraries import are missing from the Bionic libc.so they ship with;
-/// name lookups are replaced so unreachable CDN addresses are skipped.
+/// name lookups are replaced so unreachable CDN addresses are skipped, and connections so dead
+/// ones are noticed.
 unsafe extern "C" fn hook(symbol: *const c_char, _requester: *const c_char) -> *mut c_void {
     if symbol.is_null() {
         return std::ptr::null_mut();
@@ -182,8 +183,44 @@ unsafe extern "C" fn hook(symbol: *const c_char, _requester: *const c_char) -> *
         // Reachable addresses first: see dns.rs.
         b"getaddrinfo" => super::dns::getaddrinfo as *mut c_void,
         b"freeaddrinfo" => super::dns::freeaddrinfo as *mut c_void,
+        b"socket" => socket as *mut c_void,
         _ => std::ptr::null_mut(),
     }
+}
+
+/// How long the other end may leave sent data unacknowledged. This also limits connecting, so it
+/// leaves a slow network time for two more tries.
+const UNACKNOWLEDGED: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// `socket` for Apple's libraries. They keep connections open between requests, and send a key
+/// request on one that died (`lyra_core::net`) without noticing for up to 20 seconds, while every
+/// other key waits its turn. With this limit the kernel reports it, and their HTTP client opens a
+/// new connection.
+///
+/// A failure leaves glibc's `errno` rather than Bionic's, which only changes what gets logged.
+/// `connect` can't be replaced this way: its callers read `errno` to tell "in progress" apart.
+///
+/// # Safety
+/// Any arguments are fine, as for `socket(2)`. Bionic and glibc number them alike.
+unsafe extern "C" fn socket(domain: c_int, kind: c_int, protocol: c_int) -> c_int {
+    // SAFETY: a plain system call.
+    let fd = unsafe { libc::socket(domain, kind, protocol) };
+    let stream = kind & !(libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK) == libc::SOCK_STREAM;
+    let tcp = stream && matches!(protocol, 0 | libc::IPPROTO_TCP);
+    if fd >= 0 && tcp && matches!(domain, libc::AF_INET | libc::AF_INET6) {
+        let limit = UNACKNOWLEDGED.as_millis() as libc::c_uint;
+        // SAFETY: an open socket, and an option value that outlives the call.
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_USER_TIMEOUT,
+                (&raw const limit).cast(),
+                size_of::<libc::c_uint>() as libc::socklen_t,
+            );
+        }
+    }
+    fd
 }
 
 /// Nothing here forks, so fork handlers never run.
@@ -217,6 +254,27 @@ unsafe extern "C" fn memchr_chk(s: *const c_void, c: c_int, n: usize, size: usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apple_sockets_notice_dead_connections() {
+        // SAFETY: a new socket, closed below.
+        let fd = unsafe { socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        assert!(fd >= 0);
+        let (mut limit, mut len) = (0 as libc::c_uint, size_of::<libc::c_uint>() as u32);
+        // SAFETY: out slots that live through the call.
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_USER_TIMEOUT,
+                (&raw mut limit).cast(),
+                &raw mut len,
+            )
+        };
+        // SAFETY: the socket opened above.
+        unsafe { libc::close(fd) };
+        assert_eq!((rc, u128::from(limit)), (0, UNACKNOWLEDGED.as_millis()));
+    }
 
     #[test]
     fn memchr_chk_respects_null_zero_bounds_and_fortify() {

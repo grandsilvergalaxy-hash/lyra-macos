@@ -566,6 +566,17 @@ impl Track {
 
 const STALL: Duration = Duration::from_secs(30);
 const ATTEMPTS: u32 = 3;
+/// What a connection must deliver before its failure counts as a hiccup in a working download
+/// rather than one of [`TRICKLES`]: more than AAC needs for the time a stall takes to notice.
+const USEFUL: u64 = 512 << 10;
+/// How many connections in a row may deliver less than that before the song is given up on.
+const TRICKLES: u32 = 6;
+/// After this long without a read, for example during a pause, a connection may have died.
+const RESTED: Duration = Duration::from_secs(10);
+/// How long a rested connection may then stay silent before the rest is asked for on a new one.
+const RESTED_SILENCE: Duration = Duration::from_secs(3);
+/// A connection may die once in this long without counting as a slow network.
+const HICCUP: Duration = Duration::from_secs(60);
 const CHUNK: usize = 64 << 10;
 const MAX_SPARE_CHUNKS: usize = 4;
 /// Compressed bytes kept ahead of the decoder. Bounds memory while paused, yet
@@ -746,28 +757,53 @@ impl Download {
 fn fetch(agent: &ureq::Agent, source: &Source, start: u64, shared: &SharedState) -> Result<()> {
     let (lock, ready, _) = shared;
     let mut offset = start;
-    let mut failures = 0;
+    let (mut failures, mut trickles) = (0, 0);
+    let mut last_failure: Option<Instant> = None;
     let mut window = Window::default();
     loop {
         if guard(lock).cancelled {
             return Ok(());
         }
-        match fetch_from(agent, source, &mut offset, shared, &mut window) {
+        let before = offset;
+        match fetch_from(
+            agent,
+            source,
+            &mut offset,
+            shared,
+            &mut window,
+            last_failure.is_some_and(|at| at.elapsed() < HICCUP),
+        ) {
             Ok(true) => return Ok(()),
-            Ok(false) => failures = 0,
+            Ok(false) => (failures, trickles) = (0, 0),
             // Retrying the same rejected URL only delays a fresh resolution.
             Err(e) if e.is_url_rejected() => return Err(e),
             Err(e) => {
+                if guard(lock).cancelled {
+                    return Ok(());
+                }
+                if !matches!(e, Error::Status(_)) {
+                    lyra_core::net::found_dead();
+                }
+                last_failure = Some(Instant::now());
+                // Give up on a server that sends too little to play, not on a long song's third
+                // hiccup.
+                let got = offset - before;
+                if got > 0 {
+                    failures = 0;
+                    trickles = if got >= USEFUL { 0 } else { trickles + 1 };
+                    if trickles >= TRICKLES {
+                        return Err(e);
+                    }
+                    log::warn!("download interrupted at byte {offset} ({e}), resuming");
+                    continue;
+                }
                 failures += 1;
                 if failures >= ATTEMPTS {
                     return Err(e);
                 }
-                log::warn!("download interrupted at byte {offset} ({e}), resuming");
-                let _ = ready.wait_timeout_while(
-                    guard(lock),
-                    Duration::from_secs(1 << (failures - 1)),
-                    |s| !s.cancelled,
-                );
+                log::warn!("no download at byte {offset} ({e}), trying again");
+                let backoff = Duration::from_secs(1 << (failures - 1));
+                let _ = ready.wait_timeout_while(guard(lock), backoff, |s| !s.cancelled);
             }
         }
     }
@@ -785,9 +821,17 @@ fn fetch_from(
     offset: &mut u64,
     (lock, ready, _): &SharedState,
     window: &mut Window,
+    failed_lately: bool,
 ) -> Result<bool> {
-    let mut body = source.open(agent, *offset, None)?;
+    let began = Instant::now();
+    let mut body = source.open(agent, *offset, None).inspect_err(|e| {
+        if failed_lately && !matches!(e, Error::Status(_)) {
+            window.add(Meter::global(), 0, began.elapsed());
+        }
+    })?;
+    let mut rested = false;
     loop {
+        let waiting = Instant::now();
         let (remaining, mut chunk) = {
             let mut s = ready
                 .wait_while(guard(lock), |s| !s.cancelled && s.buffered >= s.read_ahead)
@@ -799,10 +843,17 @@ fn fetch_from(
             let chunk = s.spare.pop().unwrap_or_else(|| vec![0u8; CHUNK]);
             (remaining, chunk)
         };
+        rested |= waiting.elapsed() >= RESTED;
         let began = Instant::now();
-        let read = body.read(&mut chunk[..remaining]);
-        // Bytes from the cache or a download say nothing about the network.
-        if body.is_network() {
+        let mut read = || body.read(&mut chunk[..remaining]);
+        let read = if rested {
+            lyra_core::net::read_rested(RESTED_SILENCE, read)
+        } else {
+            read()
+        };
+        // Bytes from the cache or a download say nothing about the network's speed. Neither does
+        // one connection that died, but several in a short time do.
+        if body.is_network() && (read.is_ok() || failed_lately) {
             let got = read.as_ref().map_or(0, |&n| n as u64);
             if let Some(limit) = net_limit_bps()
                 && let Some(wait) =
@@ -1800,5 +1851,30 @@ mod tests {
         assert!(stream.next_packet().unwrap().is_none());
         assert_eq!(stream.decryptor.opens, 2);
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_server_that_only_trickles_is_given_up_on() {
+        let (url, worker) = local_server(|listener| {
+            for i in 1..=TRICKLES {
+                let (mut socket, _) = listener.accept().unwrap();
+                read_request(&mut socket);
+                let at = i * 10;
+                write!(
+                    socket,
+                    "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nContent-Length: {}\r\n\
+                     Content-Range: bytes {at}-999/1000\r\n\r\n0123456789",
+                    1000 - at
+                )
+                .unwrap();
+            }
+        });
+        let source = Source::new(url, 0, false).unwrap();
+        let agent = ureq::Agent::new_with_defaults();
+        let mut download = Download::start_source(agent, source, 10, CHUNK).unwrap();
+        let mut got = Vec::new();
+        assert!(download.read_to_end(&mut got).is_err());
+        worker.join().unwrap();
+        assert_eq!(got.len(), 10 * TRICKLES as usize);
     }
 }

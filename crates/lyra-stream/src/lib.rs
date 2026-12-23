@@ -85,6 +85,13 @@ impl Error {
     }
 }
 
+/// How long a connection is kept open for the next request. A new one costs well under a tenth of
+/// a second; a kept one that died costs [`lyra_core::net::FIRST_ANSWER`].
+pub(crate) const MAX_IDLE: std::time::Duration = std::time::Duration::from_secs(10);
+/// The same for a song's own file, which someone is waiting to hear: long enough to go from its
+/// header to its first sound.
+pub(crate) const MAX_MEDIA_IDLE: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Pauses before the second and third try of a small GET.
 const RETRY_DELAYS: [std::time::Duration; 2] = [
     std::time::Duration::from_millis(300),
@@ -100,6 +107,9 @@ pub(crate) fn retry<T>(what: &str, mut f: impl FnMut() -> Result<T>) -> Result<T
             Err(e) if e.is_transient() => match delays.next() {
                 Some(delay) => {
                     log::warn!("{what} failed ({e}), retrying");
+                    if !matches!(e, Error::Status(_)) {
+                        lyra_core::net::found_dead();
+                    }
                     std::thread::sleep(*delay);
                 }
                 None => return Err(e),
@@ -164,13 +174,17 @@ fn agent_with_proxy(outcome: lyra_core::proxy::EnvProxyOutcome<ureq::Proxy>) -> 
         .timeout_recv_response(Some(Duration::from_secs(15)))
         .timeout_per_read(Some(Duration::from_secs(12)))
         .max_idle_connections_per_host(6)
-        .max_idle_age(Duration::from_secs(90))
+        .max_idle_age(MAX_IDLE)
         .https_only(true)
         .http_status_as_error(false);
     if fail_closed {
         builder = builder.middleware(reject_invalid_proxy);
     }
-    builder.build().into()
+    ureq::Agent::with_parts(
+        builder.build(),
+        lyra_core::net::connector(),
+        ureq::unversioned::resolver::DefaultResolver::default(),
+    )
 }
 
 /// Blocking HTTPS agent shared by catalog, playlist and media downloads.

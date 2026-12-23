@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use lyra_core::net;
 use lyra_core::{
     Album, Artist, BrowseHome, Catalog, Credentials, Genre, GenreDetail, Item, Lyrics, Playlist,
     SearchResults, SearchSuggestions, Shelf, StationGenre, Track,
@@ -75,6 +76,8 @@ const PLAYLIST_SONG_INCLUDE: &str = "albums,artists,library";
 const MAX_PAGES: usize = 40;
 const MAX_ATTEMPTS: u32 = 3;
 const RETRY_CAP: Duration = Duration::from_secs(30);
+/// How long a connection is kept open for the next request.
+const MAX_IDLE: Duration = Duration::from_secs(15);
 const MAX_REC_EXPAND_WORKERS: usize = 4;
 
 const GENRES_TTL: Duration = Duration::from_secs(30 * 60);
@@ -1690,18 +1693,24 @@ impl Catalog for AppleMusic {
                 .map(|lyrics| (*lyrics).clone())
                 .ok_or(lyra_core::Error::NotFound);
         }
+        // Apple has none only if it says so both times. A failed request proves nothing.
+        let mut absent = true;
         match fetch_lyrics(|kind| {
-            self.get_catalog_typed(
+            let page = self.get_catalog_typed(
                 &format!("/v1/catalog/{sf}/songs/{id}/{kind}"),
                 &[("extend", "ttmlLocalizations")],
-            )
+            );
+            absent &= matches!(page, Ok(_) | Err(lyra_core::Error::NotFound));
+            page
         }) {
             Ok(parsed) => {
                 self.cache_lyrics(&sf, &id, Some(Arc::new(parsed.clone())));
                 Ok(parsed)
             }
             Err(lyra_core::Error::NotFound) => {
-                self.cache_lyrics(&sf, &id, None);
+                if absent {
+                    self.cache_lyrics(&sf, &id, None);
+                }
                 Err(lyra_core::Error::NotFound)
             }
             Err(err) => Err(err),
@@ -2003,10 +2012,11 @@ fn env_proxy() -> Option<ureq::Proxy> {
 }
 
 pub(crate) fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
+    let config = ureq::Agent::config_builder()
         .proxy(env_proxy())
         .max_idle_connections(32)
         .max_idle_connections_per_host(8)
+        .max_idle_age(MAX_IDLE)
         .timeout_resolve(Some(Duration::from_secs(4)))
         .timeout_connect(Some(Duration::from_secs(4)))
         .timeout_send_request(Some(Duration::from_secs(10)))
@@ -2015,8 +2025,12 @@ pub(crate) fn agent() -> ureq::Agent {
         .https_only(true)
         .http_status_as_error(false)
         .max_redirects(0)
-        .build()
-        .into()
+        .build();
+    ureq::Agent::with_parts(
+        config,
+        net::connector(),
+        ureq::unversioned::resolver::DefaultResolver::default(),
+    )
 }
 
 fn is_presend_timeout(err: &ureq::Error) -> bool {
@@ -2224,16 +2238,24 @@ fn get_once(
     let mut url = Cow::Borrowed(start_url);
     let mut send_query = true;
     for _ in 0..5 {
-        let mut request = agent.get(url.as_ref());
-        for &(key, value) in headers {
-            request = request.header(key, value);
-        }
-        if send_query {
-            for &(key, value) in query {
-                request = request.query(key, value);
+        let request = || {
+            let mut request = agent.get(url.as_ref());
+            for &(key, value) in headers {
+                request = request.header(key, value);
             }
+            if send_query {
+                for &(key, value) in query {
+                    request = request.query(key, value);
+                }
+            }
+            request
+        };
+        let mut response = if retries_blocked() {
+            request().call()
+        } else {
+            net::ask(MAX_IDLE, || request().call())
         }
-        let mut response = request.call().map_err(map_ureq)?;
+        .map_err(map_ureq)?;
         let status = response.status().as_u16();
         let retry_after = response
             .headers()
@@ -4289,6 +4311,8 @@ mod network_and_cache_tests {
                 Some((200, sf_json.clone()))
             } else if path.contains("/songs/missing-track/") {
                 Some((404, "{}".into()))
+            } else if path.contains("/songs/half-track/syllable") {
+                Some((500, "{}".into()))
             } else if path.contains("/songs/flaky-track/") {
                 if flaky_bg.load(Ordering::SeqCst) {
                     Some((500, "{}".into()))
@@ -4322,6 +4346,16 @@ mod network_and_cache_tests {
             Err(lyra_core::Error::NotFound)
         ));
         assert_eq!(server.total_requests(), 0);
+
+        // One 404 after a failed request does not prove that there are no lyrics.
+        for _ in 0..2 {
+            server.clear_requests();
+            assert!(matches!(
+                client.lyrics("half-track"),
+                Err(lyra_core::Error::NotFound)
+            ));
+            assert_eq!(server.count_matching("/songs/half-track/"), 2);
+        }
 
         // Transient 500 error is returned and NOT negatively cached, so retry succeeds & caches.
         assert!(matches!(

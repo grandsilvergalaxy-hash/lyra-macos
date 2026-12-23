@@ -18,6 +18,7 @@ use std::time::Duration;
 pub mod downloads;
 pub mod mock;
 mod mock_art;
+pub mod net;
 pub mod play;
 pub mod proxy;
 mod song_analysis;

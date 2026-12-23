@@ -231,12 +231,15 @@ impl Lyra {
         let epoch = self.catalog_gen;
         for (i, tab) in tabs.into_iter().enumerate() {
             let step = i as u32 + u32::from(first_waits);
+            // Without a saved list there is nothing to replace: opening the tab meanwhile already
+            // loads it.
+            let replace = self.has_library_tab(tab);
             let later = handle.clone().filter(|_| step > 0);
             let scheduled = later.is_some_and(|handle| {
                 rune::task::spawn_after("startup refresh", REFRESH_STEP * step, move || {
                     handle.update_if(move |s, _| {
                         if s.catalog_gen == epoch {
-                            let before = std::mem::replace(&mut s.startup.force_refresh, true);
+                            let before = std::mem::replace(&mut s.startup.force_refresh, replace);
                             s.refresh_library_tab(tab);
                             s.startup.force_refresh = before;
                         }
@@ -248,6 +251,17 @@ impl Lyra {
             if !scheduled {
                 self.refresh_library_tab(tab);
             }
+        }
+    }
+
+    fn has_library_tab(&self, tab: LibTab) -> bool {
+        match tab {
+            LibTab::Recent => self.recent.ready().is_some(),
+            LibTab::Albums => self.lib_albums.ready().is_some(),
+            LibTab::Artists => self.lib_artists.ready().is_some(),
+            LibTab::Songs => self.lib_songs.ready().is_some(),
+            LibTab::MadeForYou => self.made_for_you.ready().is_some(),
+            LibTab::Playlists | LibTab::Downloaded => false,
         }
     }
 
@@ -302,5 +316,19 @@ mod tests {
         cache.clear();
         expired.write(&vec!["obsolete account"]).unwrap();
         assert!(reopened.read::<Vec<String>>("songs").is_idle());
+    }
+
+    #[test]
+    fn a_delayed_refresh_replaces_saved_lists_only() {
+        let mut app = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        app.defer_spawns = true;
+        app.lib_songs = Load::Loading;
+        app.startup.force_refresh = app.has_library_tab(LibTab::Songs);
+        app.refresh_library_tab(LibTab::Songs);
+        assert!(app.deferred_spawns.is_empty(), "songs were requested twice");
+        app.lib_songs = Load::Ready(Vec::new());
+        app.startup.force_refresh = app.has_library_tab(LibTab::Songs);
+        app.refresh_library_tab(LibTab::Songs);
+        assert_eq!(app.deferred_spawns.len(), 1);
     }
 }

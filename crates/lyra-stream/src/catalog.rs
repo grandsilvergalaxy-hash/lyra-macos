@@ -1,6 +1,6 @@
 //! Apple Music catalog lookup: song metadata and its enhanced-HLS master URL.
 
-use lyra_core::{MusicalKey, SongAnalysis};
+use lyra_core::{MusicalKey, SongAnalysis, net::ask};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -121,18 +121,22 @@ fn fetch_song(
     id: &str,
     storefront: &str,
 ) -> Result<Vec<u8>> {
-    let mut request = agent
-        .get(url)
-        .header("Authorization", &format!("Bearer {developer_token}"))
-        .header("Origin", "https://music.apple.com")
-        .header("Referer", "https://music.apple.com/")
-        .header("User-Agent", USER_AGENT)
-        .header("Accept", "application/json");
-    if !media_user_token.is_empty() {
-        request = request.header("Media-User-Token", media_user_token);
-    }
+    let request = || {
+        let request = agent
+            .get(url)
+            .header("Authorization", &format!("Bearer {developer_token}"))
+            .header("Origin", "https://music.apple.com")
+            .header("Referer", "https://music.apple.com/")
+            .header("User-Agent", USER_AGENT)
+            .header("Accept", "application/json");
+        if media_user_token.is_empty() {
+            request
+        } else {
+            request.header("Media-User-Token", media_user_token)
+        }
+    };
     // Agents built with http_status_as_error(true) report the status as an error.
-    let mut response = match request.call() {
+    let mut response = match ask(crate::MAX_IDLE, || request().call()) {
         Ok(r) => r,
         Err(ureq::Error::StatusCode(status)) => return Err(status_error(status, id, storefront)),
         Err(e) => return Err(e.into()),

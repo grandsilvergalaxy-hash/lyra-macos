@@ -6,6 +6,7 @@ use crate::{
     media::{Piece, Source},
     stream::{Selected, Track},
 };
+use lyra_core::net::ask;
 use serde_json::{Value, json};
 use std::io::{self, Read, Seek, SeekFrom};
 
@@ -58,16 +59,18 @@ pub fn lookup_url(
     // Request shape from vibez's FetchLibraryAssetURL (MIT).
     let request = json!({ "universalLibraryId": id, "isLibrary": true }).to_string();
     let body = {
-        let mut response = agent
-            .post(PLAYBACK_URL)
-            .header("Authorization", &format!("Bearer {developer_token}"))
-            .header("X-Apple-Music-User-Token", media_user_token)
-            .header("Origin", "https://music.apple.com")
-            .header("Referer", "https://music.apple.com/")
-            .header("User-Agent", USER_AGENT)
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json")
-            .send(request.as_str())?;
+        let mut response = ask(crate::MAX_IDLE, || {
+            agent
+                .post(PLAYBACK_URL)
+                .header("Authorization", &format!("Bearer {developer_token}"))
+                .header("X-Apple-Music-User-Token", media_user_token)
+                .header("Origin", "https://music.apple.com")
+                .header("Referer", "https://music.apple.com/")
+                .header("User-Agent", USER_AGENT)
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json")
+                .send(request.as_str())
+        })?;
         match response.status().as_u16() {
             200 => response
                 .body_mut()

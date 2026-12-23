@@ -10,3 +10,4 @@ homepage.workspace = true
 [dependencies]
 serde = { workspace = true }
 thiserror = { workspace = true }
+ureq = { workspace = true }
