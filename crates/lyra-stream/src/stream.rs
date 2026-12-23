@@ -495,8 +495,9 @@ const ATTEMPTS: u32 = 3;
 const USEFUL: u64 = 512 << 10;
 /// How many connections in a row may deliver less than that before the song is given up on.
 const TRICKLES: u32 = 6;
-/// After this long without a read, for example during a pause, a connection may have died.
-const RESTED: Duration = Duration::from_secs(10);
+/// After this long without a read, for example while the song before it plays, a connection may
+/// have died.
+const RESTED: Duration = Duration::from_secs(1);
 /// How long a rested connection may then stay silent before the rest is asked for on a new one.
 const RESTED_SILENCE: Duration = Duration::from_secs(3);
 /// A connection may die once in this long without counting as a slow network.
