@@ -536,7 +536,7 @@ mod tests {
         saved.save(&path).unwrap();
 
         let (mut history, listener, client) = fixture(path.clone());
-        client.cache_recommendations(0, "us", "en", vec![json!({})]);
+        client.cache_recommendations(0, "us", "en", crate::MappedRecommendations::default());
         history.configure(true, &apple.credentials());
         let (mut stream, retry) = request(&listener, "fake-listener");
         assert_eq!(
@@ -548,7 +548,7 @@ mod tests {
             .unwrap();
         wait_for(|| history.take_home_refresh());
         assert!(client.cached_recommendations("us", "en").is_none());
-        client.cache_recommendations(0, "us", "en", vec![json!({})]);
+        client.cache_recommendations(0, "us", "en", crate::MappedRecommendations::default());
         assert!(client.cached_recommendations("us", "en").is_none());
         assert!(!history.take_home_refresh());
         drop(history);

@@ -328,7 +328,7 @@ wire_struct!(
     pub(crate) struct RawResource {
         pub id: Option<String> = "de_trimmed",
         #[serde(rename = "type")] pub kind: String = "de_str_or_empty",
-        pub attributes: Option<RawAttrs> = "de_opt_map",
+        pub attributes: Option<Box<RawAttrs>> = "de_opt_boxed_map",
         pub relationships: Option<Box<RawRelationships>> = "de_opt_boxed_map",
         pub views: Option<Box<RawViews>> = "de_opt_boxed_map",
     }
@@ -626,7 +626,7 @@ impl<'de> Deserialize<'de> for RawSuggestionContent {
             data: Option<Vec<RawResource>> = "de_opt_map_vec",
             id: Option<String> = "de_trimmed",
             #[serde(rename = "type")] kind: String = "de_str_or_empty",
-            attributes: Option<RawAttrs> = "de_opt_map",
+            attributes: Option<Box<RawAttrs>> = "de_opt_boxed_map",
             relationships: Option<Box<RawRelationships>> = "de_opt_boxed_map",
             views: Option<Box<RawViews>> = "de_opt_boxed_map",
         }

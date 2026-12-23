@@ -57,9 +57,13 @@ pub(crate) fn collapse_ws(input: &str) -> String {
 /// Fast-paths clean ASCII strings (no leading/trailing space, no consecutive spaces,
 /// no control characters) with a single copy.
 pub(crate) fn normalize_display(input: &str) -> String {
-    let bytes = input.as_bytes();
-    if is_clean_ascii_display(bytes) {
-        return input.to_string();
+    normalize_display_cow(input).into_owned()
+}
+
+/// Like [`normalize_display`], borrowing the input unchanged when it is already clean ASCII.
+pub(crate) fn normalize_display_cow(input: &str) -> Cow<'_, str> {
+    if is_clean_ascii_display(input.as_bytes()) {
+        return Cow::Borrowed(input);
     }
     let mut out = String::with_capacity(input.len());
     let mut pending_space = false;
@@ -76,7 +80,7 @@ pub(crate) fn normalize_display(input: &str) -> String {
         }
         out.push(ch);
     }
-    out
+    Cow::Owned(out)
 }
 
 #[inline]

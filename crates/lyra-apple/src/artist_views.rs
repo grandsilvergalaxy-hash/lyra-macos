@@ -1,12 +1,13 @@
 //! Catalog artist views and About fields.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use lyra_core::{Artist, Playlist, Track};
 
 use crate::album_views;
 use crate::map;
-use crate::text::normalize_display;
+use crate::text::normalize_display_cow;
 use crate::wire::{RawAttrs, RawResource, RawViews};
 
 /// `views` query for the artist page. `featured-music-videos` backs up
@@ -62,8 +63,16 @@ pub(crate) fn apply(artist: &mut Artist, attrs: &mut RawAttrs, views: Option<Raw
 
 fn normalize_genres(raw: Vec<String>) -> Vec<String> {
     raw.into_iter()
-        .map(|name| normalize_display(&name))
-        .filter(|name| !name.is_empty())
+        .filter_map(|name| {
+            if name.is_empty() {
+                return None;
+            }
+            let out = match normalize_display_cow(&name) {
+                Cow::Borrowed(_) => name,
+                Cow::Owned(normalized) => normalized,
+            };
+            (!out.is_empty()).then_some(out)
+        })
         .collect()
 }
 
@@ -128,7 +137,7 @@ fn similar_from_vec(items: Vec<RawResource>, self_id: &str) -> Vec<Artist> {
             id,
             name,
             genre,
-            artwork: attrs.artwork.and_then(map::into_artwork),
+            artwork: attrs.artwork.take().and_then(map::into_artwork),
             ..Artist::default()
         });
     }

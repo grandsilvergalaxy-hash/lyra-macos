@@ -24,7 +24,7 @@ pub(crate) fn into_artist(mut res: RawResource) -> Option<Artist> {
         .filter(|id| !id.is_empty() && !id.starts_with("r."))
         .map(str::to_string);
     let fallback_art = catalog_rel
-        .and_then(|c| c.attributes.as_mut())
+        .and_then(|c| c.attributes.as_deref_mut())
         .and_then(|a| a.artwork.take())
         .and_then(map::into_artwork);
     let mut artist = map::into_artist(res)?;
@@ -37,15 +37,31 @@ pub(crate) fn into_artist(mut res: RawResource) -> Option<Artist> {
     (!artist.name.is_empty()).then_some(artist)
 }
 
-pub(crate) fn made_for_you_playlists(
-    recommendations: &[Value],
-    library: &[Playlist],
-) -> Vec<Playlist> {
+pub(crate) fn recommendation_made_for_you_playlists(recommendations: &[Value]) -> Vec<Playlist> {
     let mut out = Vec::new();
     let mut seen_ids = HashSet::new();
     let mut seen_titles = HashSet::new();
     for rec in recommendations {
         walk(rec, false, &mut out, &mut seen_ids, &mut seen_titles, 0);
+    }
+    out
+}
+
+pub(crate) fn merge_made_for_you_with_library(
+    from_recs: &[Playlist],
+    library: &[Playlist],
+) -> Vec<Playlist> {
+    let mut out = from_recs.to_vec();
+    if !library.iter().any(|p| is_personal_playlist(&p.title)) {
+        return out;
+    }
+    let mut seen_ids: HashSet<String> = HashSet::with_capacity(out.len());
+    let mut seen_titles: HashSet<String> = HashSet::with_capacity(out.len());
+    for playlist in &out {
+        seen_ids.insert(playlist.id.clone());
+        if is_personal_playlist(&playlist.title) {
+            seen_titles.insert(playlist.title.to_lowercase());
+        }
     }
     for playlist in library {
         if is_personal_playlist(&playlist.title) {
@@ -53,6 +69,15 @@ pub(crate) fn made_for_you_playlists(
         }
     }
     out
+}
+
+#[cfg(test)]
+pub(crate) fn made_for_you_playlists(
+    recommendations: &[Value],
+    library: &[Playlist],
+) -> Vec<Playlist> {
+    let from_recs = recommendation_made_for_you_playlists(recommendations);
+    merge_made_for_you_with_library(&from_recs, library)
 }
 
 fn walk(

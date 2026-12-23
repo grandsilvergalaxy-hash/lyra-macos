@@ -4,6 +4,7 @@
 //! without intermediate `serde_json::Value` trees), with zero-clone `&Value` adapters for
 //! hydrated recommendations and unit tests.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use lyra_core::{
@@ -12,7 +13,10 @@ use lyra_core::{
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::text::{contains_ignore_ascii_case, normalize_display, strip_html};
+use crate::text::{
+    contains_ignore_ascii_case, find_ignore_ascii_case, normalize_display, normalize_display_cow,
+    strip_html,
+};
 use crate::wire::{
     RawArtwork, RawAttrs, RawChartsEnvelope, RawNotes, RawRef, RawRelationships, RawResource,
     RawSearchEnvelope, RawSearchSections,
@@ -115,7 +119,7 @@ pub(crate) fn into_item(res: RawResource) -> Option<Item> {
         _ => {
             if res
                 .attributes
-                .as_ref()
+                .as_deref()
                 .and_then(|a| a.play_params.as_ref())
                 .is_some_and(|p| p.kind == "musicVideo")
             {
@@ -162,7 +166,7 @@ pub(crate) fn into_album(mut res: RawResource, include_full: bool) -> Option<Alb
             if catalog.attributes.is_some() {
                 if let Some(mut album) = into_album(catalog, include_full) {
                     album.in_library = true;
-                    if let Some(outer_attrs) = res.attributes.as_mut() {
+                    if let Some(outer_attrs) = res.attributes.as_deref_mut() {
                         if album.date_added.is_none() {
                             album.date_added = outer_attrs.date_added.take();
                         }
@@ -215,7 +219,7 @@ fn library_membership(kind: &str, rels: Option<&RawRelationships>) -> bool {
 fn into_album_body(res: RawResource, include_full: bool) -> Option<Album> {
     let id = res.id?;
     let in_library = library_membership(&res.kind, res.relationships.as_deref());
-    let mut attrs = res.attributes.unwrap_or_default();
+    let mut attrs = res.attributes.map_or_else(RawAttrs::default, |b| *b);
     let title = attrs.name.take().unwrap_or_default();
     let artist = attrs.artist_name.take().unwrap_or_default();
     let mut rels = res.relationships.map(|b| *b);
@@ -227,7 +231,7 @@ fn into_album_body(res: RawResource, include_full: bool) -> Option<Album> {
     } else if let Some(cat_traits) = rels
         .as_ref()
         .and_then(|r| r.catalog.data.first())
-        .and_then(|c| c.attributes.as_ref())
+        .and_then(|c| c.attributes.as_deref())
         .map(|a| &a.audio_traits)
     {
         map_traits_slice(cat_traits)
@@ -288,7 +292,7 @@ pub(crate) fn into_playlist(res: RawResource, extra_tracks: Vec<Track>) -> Optio
     let id = res.id?;
     let is_library = res.kind.starts_with("library-") || id.starts_with("p.");
     let in_library = is_library || library_membership(&res.kind, res.relationships.as_deref());
-    let mut attrs = res.attributes.unwrap_or_default();
+    let mut attrs = res.attributes.map_or_else(RawAttrs::default, |b| *b);
     let mut rels = res.relationships.map(|b| *b);
     let mut tracks: Vec<Track> = rels
         .as_mut()
@@ -329,7 +333,7 @@ pub(crate) fn into_playlist(res: RawResource, extra_tracks: Vec<Track>) -> Optio
 
 pub(crate) fn into_artist(res: RawResource) -> Option<Artist> {
     let id = res.id?;
-    let mut attrs = res.attributes.unwrap_or_default();
+    let mut attrs = res.attributes.map_or_else(RawAttrs::default, |b| *b);
     let name = attrs.name.take().unwrap_or_default();
     let mut views = res.views.map(|b| *b);
     let inherited = Inherited {
@@ -419,7 +423,7 @@ pub(crate) fn into_track(res: RawResource) -> Option<Track> {
 fn into_track_in(res: RawResource, inherited: Inherited<'_>) -> Option<Track> {
     let id = resolve_track_id(&res)?;
     let in_library = library_membership(&res.kind, res.relationships.as_deref());
-    let mut attrs = res.attributes.unwrap_or_default();
+    let mut attrs = res.attributes.map_or_else(RawAttrs::default, |b| *b);
     let play_params = attrs.play_params.take();
     let playable = play_params.is_some();
     let cloud_id = play_params
@@ -458,7 +462,7 @@ fn into_track_in(res: RawResource, inherited: Inherited<'_>) -> Option<Track> {
         .and_then(|c| c.attributes.take());
     let traits = if !attrs.audio_traits.is_empty() {
         map_traits_slice(&attrs.audio_traits)
-    } else if let Some(cat) = catalog_attrs.as_ref() {
+    } else if let Some(cat) = catalog_attrs.as_deref() {
         map_traits_slice(&cat.audio_traits)
     } else {
         AudioTraits::default()
@@ -476,11 +480,15 @@ fn into_track_in(res: RawResource, inherited: Inherited<'_>) -> Option<Track> {
                 .collect();
             (!names.is_empty()).then(|| names.join(", "))
         })
-        .or_else(|| catalog_attrs.as_mut().and_then(|c| c.composer_name.take()));
+        .or_else(|| {
+            catalog_attrs
+                .as_deref_mut()
+                .and_then(|c| c.composer_name.take())
+        });
     let release_date = clean_release_date(attrs.release_date.take())
         .or_else(|| {
             catalog_attrs
-                .as_mut()
+                .as_deref_mut()
                 .and_then(|c| clean_release_date(c.release_date.take()))
         })
         .or_else(|| inherited.release_date.map(str::to_string));
@@ -489,7 +497,7 @@ fn into_track_in(res: RawResource, inherited: Inherited<'_>) -> Option<Track> {
         .as_deref()
         .or_else(|| {
             catalog_attrs
-                .as_ref()
+                .as_deref()
                 .and_then(|c| c.content_rating.as_deref())
         })
         .is_some_and(|r| r.eq_ignore_ascii_case("explicit"));
@@ -499,14 +507,14 @@ fn into_track_in(res: RawResource, inherited: Inherited<'_>) -> Option<Track> {
         .next()
         .or_else(|| {
             catalog_attrs
-                .as_mut()
+                .as_deref_mut()
                 .and_then(|c| c.genre_names.drain(..).next())
         })
         .or_else(|| inherited.genre.map(str::to_string));
     let isrc = attrs
         .isrc
         .take()
-        .or_else(|| catalog_attrs.as_mut().and_then(|c| c.isrc.take()));
+        .or_else(|| catalog_attrs.as_deref_mut().and_then(|c| c.isrc.take()));
     Some(Track {
         cloud_id,
         source: None,
@@ -538,7 +546,11 @@ fn into_track_in(res: RawResource, inherited: Inherited<'_>) -> Option<Track> {
 /// else `relationships.catalog.data[0].id`, else `playParams.id`, else `id`.
 fn resolve_track_id(res: &RawResource) -> Option<String> {
     if res.kind.starts_with("library-") {
-        if let Some(params) = res.attributes.as_ref().and_then(|a| a.play_params.as_ref()) {
+        if let Some(params) = res
+            .attributes
+            .as_deref()
+            .and_then(|a| a.play_params.as_ref())
+        {
             if let Some(id) = params
                 .reporting_id
                 .as_deref()
@@ -560,7 +572,7 @@ fn resolve_track_id(res: &RawResource) -> Option<String> {
         }
         if let Some(id) = res
             .attributes
-            .as_ref()
+            .as_deref()
             .and_then(|a| a.play_params.as_ref())
             .and_then(|p| p.id.as_deref())
         {
@@ -836,6 +848,17 @@ pub(crate) fn into_artwork(art: RawArtwork) -> Option<Artwork> {
     })
 }
 
+fn into_artwork_ref(art: &RawArtwork) -> Option<Artwork> {
+    Some(Artwork {
+        url_template: art.url.clone()?,
+        width: art.width.and_then(|n| u32::try_from(n).ok()).unwrap_or(0),
+        height: art.height.and_then(|n| u32::try_from(n).ok()).unwrap_or(0),
+        bg_color: clean_color_ref(art.bg_color.as_deref()),
+        text_color1: clean_color_ref(art.text_color1.as_deref()),
+        text_color2: clean_color_ref(art.text_color2.as_deref()),
+    })
+}
+
 fn clean_color(raw: Option<String>) -> Option<String> {
     let raw = raw?;
     let trimmed = raw.trim_start_matches('#');
@@ -848,6 +871,11 @@ fn clean_color(raw: Option<String>) -> Option<String> {
     }
 }
 
+fn clean_color_ref(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim_start_matches('#');
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 /// Wide editorial crop for the artist hero.
 pub(crate) fn banner_artwork(entries: &[(String, RawArtwork)]) -> Option<Artwork> {
     const KEYS: &[&str] = &[
@@ -858,7 +886,7 @@ pub(crate) fn banner_artwork(entries: &[(String, RawArtwork)]) -> Option<Artwork
     ];
     for key in KEYS {
         if let Some((_, raw)) = entries.iter().find(|(k, _)| k == key)
-            && let Some(art) = into_artwork(raw.clone())
+            && let Some(art) = into_artwork_ref(raw)
         {
             return Some(art);
         }
@@ -868,17 +896,19 @@ pub(crate) fn banner_artwork(entries: &[(String, RawArtwork)]) -> Option<Artwork
 
 fn artwork_from_attrs(attrs: &mut RawAttrs) -> Option<Artwork> {
     attrs.artwork.take().and_then(into_artwork).or_else(|| {
-        let mut best: Option<(i64, Artwork)> = None;
-        for (key, item) in &attrs.editorial_artwork {
-            let Some(art) = into_artwork(item.clone()) else {
+        let mut best: Option<(i64, usize)> = None;
+        for (idx, (key, item)) in attrs.editorial_artwork.iter().enumerate() {
+            if item.url.is_none() {
                 continue;
-            };
-            let rank = editorial_rank(key, art.width, art.height);
-            if best.as_ref().is_none_or(|(score, _)| rank > *score) {
-                best = Some((rank, art));
+            }
+            let width = item.width.and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
+            let height = item.height.and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
+            let rank = editorial_rank(key, width, height);
+            if best.is_none_or(|(score, _)| rank > score) {
+                best = Some((rank, idx));
             }
         }
-        best.map(|(_, art)| art)
+        best.and_then(|(_, idx)| into_artwork_ref(&attrs.editorial_artwork[idx].1))
     })
 }
 
@@ -993,7 +1023,7 @@ fn track_album_date_added(rels: Option<&mut RawRelationships>) -> Option<String>
         .albums
         .data
         .iter_mut()
-        .find_map(|a| a.attributes.as_mut()?.date_added.take())
+        .find_map(|a| a.attributes.as_deref_mut()?.date_added.take())
 }
 
 /// Checks direct catalog track `albums` first, then falls back to a nested `catalog`
@@ -1047,8 +1077,8 @@ fn primary_artist_match(credited: &str, artist: &str) -> bool {
     if credited.eq_ignore_ascii_case(artist) {
         return true;
     }
-    let credited = normalize_display(credited).to_lowercase();
-    let artist = normalize_display(artist).to_lowercase();
+    let credited = normalize_display_cow(credited).to_lowercase();
+    let artist = normalize_display_cow(artist).to_lowercase();
     if artist.is_empty() || credited.is_empty() {
         return false;
     }
@@ -1098,7 +1128,7 @@ fn owned_albums(items: Vec<RawResource>, name: &str, id: &str) -> Vec<Album> {
     let mut seen = HashSet::with_capacity(items.len());
     let mut out = Vec::with_capacity(items.len());
     for item in items {
-        let Some(attrs) = item.attributes.as_ref() else {
+        let Some(attrs) = item.attributes.as_deref() else {
             continue;
         };
         if attrs.is_single || attrs.name.is_none() {
@@ -1279,10 +1309,45 @@ fn collapse_alnum(input: &str) -> String {
     out
 }
 
-fn strip_popular_edition_groups(lower: &str) -> String {
-    let mut out = String::with_capacity(lower.len());
-    let bytes = lower.as_bytes();
+fn collapse_alnum_artist(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 8);
+    let mut prev_space = true;
+    for ch in input.chars() {
+        if matches!(ch, '\'' | '\u{2019}' | '\u{2018}' | '`') {
+            continue;
+        }
+        if ch == '&' {
+            if !out.is_empty() && !prev_space {
+                out.push(' ');
+            }
+            out.push_str("and ");
+            prev_space = true;
+            continue;
+        }
+        if ch.is_alphanumeric() {
+            for lower in ch.to_lowercase() {
+                out.push(lower);
+            }
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn strip_popular_edition_groups(text: &str) -> Cow<'_, str> {
+    if !text.contains(['(', '[']) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
     let mut i = 0;
+    let mut stripped_any = false;
     while i < bytes.len() {
         let close = match bytes[i] {
             b'(' => Some(b')'),
@@ -1290,24 +1355,32 @@ fn strip_popular_edition_groups(lower: &str) -> String {
             _ => None,
         };
         if let Some(close_byte) = close
-            && let Some(rel_end) = lower[i + 1..].find(close_byte as char)
+            && let Some(rel_end) = text[i + 1..].find(close_byte as char)
         {
-            let inner = &lower[i + 1..i + 1 + rel_end];
+            let inner = &text[i + 1..i + 1 + rel_end];
             if contains_edition_keyword(inner, POPULAR_EDITION_KEYWORDS) {
                 i += rel_end + 2;
+                stripped_any = true;
                 continue;
             }
         }
-        let ch = lower[i..].chars().next().unwrap();
+        let ch = text[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
     }
-    out
+    if stripped_any {
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(text)
+    }
 }
 
 fn normalize_popular_title(title: &str) -> String {
-    let lower = normalize_display(title).to_lowercase();
-    let stripped = strip_popular_edition_groups(&lower);
+    if !title.contains(['(', '[', '-', '—', '–']) {
+        return collapse_alnum(title);
+    }
+    let norm = normalize_display_cow(title);
+    let stripped = strip_popular_edition_groups(&norm);
     let mut trimmed = stripped.trim();
     for sep in [" - ", " — ", " – "] {
         if let Some((head, tail)) = trimmed.rsplit_once(sep)
@@ -1322,8 +1395,8 @@ fn normalize_popular_title(title: &str) -> String {
 }
 
 fn normalize_popular_artist(artist: &str) -> String {
-    let lower = normalize_display(artist).to_lowercase();
-    let mut primary = lower.as_str();
+    let norm = normalize_display_cow(artist);
+    let mut primary = norm.as_ref();
     for marker in [
         " feat. ",
         " feat ",
@@ -1335,19 +1408,18 @@ fn normalize_popular_artist(artist: &str) -> String {
         " [feat.",
         " [ft.",
     ] {
-        if let Some((head, _)) = primary.split_once(marker)
-            && !head.trim().is_empty()
-        {
-            primary = head;
+        if let Some(pos) = find_ignore_ascii_case(primary, marker) {
+            let head = &primary[..pos];
+            if !head.trim().is_empty() {
+                primary = head;
+            }
         }
     }
-    collapse_alnum(&primary.replace('&', " and "))
-}
-
-fn normalized_popular_key(title: &str, artist: &str) -> Option<(String, String)> {
-    let t = normalize_popular_title(title);
-    let a = normalize_popular_artist(artist);
-    (!t.is_empty() && !a.is_empty()).then_some((t, a))
+    if primary.contains('&') {
+        collapse_alnum_artist(primary)
+    } else {
+        collapse_alnum(primary)
+    }
 }
 
 /// Marks tracks on `album` that appear in `top_songs` as `popular = true`, matching by
@@ -1358,28 +1430,66 @@ pub fn mark_popular_tracks(album: &mut Album, top_songs: &[Track]) {
         return;
     }
     let mut ids: HashSet<&str> = HashSet::with_capacity(top_songs.len());
-    let mut keys: HashSet<(String, String)> = HashSet::with_capacity(top_songs.len());
     for song in top_songs {
         let id = song.id.trim();
         if !id.is_empty() {
             ids.insert(id);
         }
-        if !song.is_music_video
-            && let Some(key) = normalized_popular_key(&song.title, &song.artist)
-        {
-            keys.insert(key);
-        }
     }
+    // Pass 1: zero-allocation catalog ID match.
+    let mut needs_title_match = false;
     for track in &mut album.tracks {
         if track.popular {
             continue;
         }
         let id = track.id.trim();
-        if (!id.is_empty() && ids.contains(id))
-            || (!track.is_music_video
-                && normalized_popular_key(&track.title, &track.artist)
-                    .is_some_and(|key| keys.contains(&key)))
-        {
+        if !id.is_empty() && ids.contains(id) {
+            track.popular = true;
+        } else if !track.is_music_video {
+            needs_title_match = true;
+        }
+    }
+    if !needs_title_match {
+        return;
+    }
+    // Pass 2: normalized (title, artist) match with last-artist memoization.
+    let mut keys: HashSet<(String, String)> = HashSet::with_capacity(top_songs.len());
+    let mut cached_raw_artist: &str = "";
+    let mut cached_norm_artist = String::new();
+    for song in top_songs {
+        if song.is_music_video {
+            continue;
+        }
+        let title = normalize_popular_title(&song.title);
+        if title.is_empty() {
+            continue;
+        }
+        if song.artist != cached_raw_artist {
+            cached_raw_artist = &song.artist;
+            cached_norm_artist = normalize_popular_artist(cached_raw_artist);
+        }
+        if !cached_norm_artist.is_empty() {
+            keys.insert((title, cached_norm_artist.clone()));
+        }
+    }
+    if keys.is_empty() {
+        return;
+    }
+    let mut cached_track_raw: &str = "";
+    let mut cached_track_norm = String::new();
+    for track in &mut album.tracks {
+        if track.popular || track.is_music_video {
+            continue;
+        }
+        let title = normalize_popular_title(&track.title);
+        if title.is_empty() {
+            continue;
+        }
+        if track.artist != cached_track_raw {
+            cached_track_raw = &track.artist;
+            cached_track_norm = normalize_popular_artist(cached_track_raw);
+        }
+        if !cached_track_norm.is_empty() && keys.contains(&(title, cached_track_norm.clone())) {
             track.popular = true;
         }
     }

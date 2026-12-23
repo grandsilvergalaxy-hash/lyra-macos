@@ -11,7 +11,7 @@
 
 use lyra_core::{LyricLine, LyricWord, Lyrics};
 
-use crate::text::{collapse_ws, decode_entities, strip_comments};
+use crate::text::{collapse_ws, decode_entities, is_display_space, strip_comments};
 
 struct RawLine {
     start: Option<u64>,
@@ -60,9 +60,24 @@ pub(crate) fn parse_ttml(ttml: &str) -> Lyrics {
         synced |= start.is_some();
         let preserve =
             attr(open, "xml:space").map_or(doc_preserve, |v| v.eq_ignore_ascii_case("preserve"));
-        let text = line_text(open, inner, preserve);
+        let (chunks, any_timed) = parse_line_chunks(inner);
+        let mut text = text_from_chunks(&chunks, preserve);
+        let mut used_open_attr = false;
+        if text.is_empty()
+            && let Some(value) = attr(open, "text")
+        {
+            let fallback = normalize_line_text(&decode_entities(value), preserve);
+            if !fallback.is_empty() {
+                text = fallback;
+                used_open_attr = true;
+            }
+        }
         if !text.is_empty() {
-            let mut words = line_words(inner, preserve, start, end);
+            let mut words = if any_timed && !used_open_attr {
+                words_from_chunks(&chunks, preserve, start, end)
+            } else {
+                Vec::new()
+            };
             if !words.is_empty() && !words_match_text(&words, &text) {
                 words.clear();
             }
@@ -230,14 +245,7 @@ fn parse_clock(trimmed: &str) -> Option<u64> {
     Some(millis)
 }
 
-fn line_text(open_tag: &str, inner: &str, preserve: bool) -> String {
-    let mut text = text_nodes(inner);
-    if text.trim().is_empty()
-        && let Some(value) = attr(open_tag, "text")
-    {
-        text = value.to_string();
-    }
-    let decoded = decode_entities(&text);
+fn normalize_line_text(decoded: &str, preserve: bool) -> String {
     if preserve {
         let trimmed = decoded.trim();
         if !trimmed.bytes().any(|b| matches!(b, b'\n' | b'\r' | b'\t')) {
@@ -251,7 +259,54 @@ fn line_text(open_tag: &str, inner: &str, preserve: bool) -> String {
             })
             .collect()
     } else {
-        collapse_ws(&decoded)
+        collapse_ws(decoded)
+    }
+}
+
+fn text_from_chunks(chunks: &[Fragment], preserve: bool) -> String {
+    let total_len: usize = chunks.iter().map(|c| c.text.len()).sum();
+    if total_len == 0 {
+        return String::new();
+    }
+    if preserve {
+        let mut flat = String::with_capacity(total_len);
+        for chunk in chunks {
+            flat.push_str(&chunk.text);
+        }
+        let trimmed = flat.trim();
+        if !trimmed.bytes().any(|b| matches!(b, b'\n' | b'\r' | b'\t')) {
+            return if trimmed.len() == flat.len() {
+                flat
+            } else {
+                trimmed.to_string()
+            };
+        }
+        trimmed
+            .chars()
+            .map(|ch| match ch {
+                '\n' | '\r' | '\t' => ' ',
+                other => other,
+            })
+            .collect()
+    } else {
+        let mut out = String::with_capacity(total_len);
+        let mut pending_space = false;
+        for chunk in chunks {
+            for ch in chunk.text.chars() {
+                if is_display_space(ch) {
+                    if !out.is_empty() {
+                        pending_space = true;
+                    }
+                    continue;
+                }
+                if pending_space {
+                    out.push(' ');
+                    pending_space = false;
+                }
+                out.push(ch);
+            }
+        }
+        out
     }
 }
 
@@ -264,27 +319,6 @@ fn document_preserves_space(source: &str) -> bool {
     };
     attr(&source[open_at..=tag_end], "xml:space")
         .is_some_and(|v| v.eq_ignore_ascii_case("preserve"))
-}
-
-/// Character data, plus `text="…"` on empty child elements (Apple sometimes uses that).
-fn text_nodes(inner: &str) -> String {
-    let mut out = String::with_capacity(inner.len());
-    let mut rest = inner;
-    while let Some(start) = rest.find('<') {
-        out.push_str(&rest[..start]);
-        let Some(end) = rest[start..].find('>') else {
-            return out;
-        };
-        let tag = &rest[start..=start + end];
-        if tag.ends_with("/>")
-            && let Some(value) = attr(tag, "text")
-        {
-            out.push_str(value);
-        }
-        rest = &rest[start + end + 1..];
-    }
-    out.push_str(rest);
-    out
 }
 
 #[inline]
@@ -373,25 +407,17 @@ fn attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     None
 }
 
-/// Timed `<span>` leaves in document order. Untimed lines return an empty vec immediately.
-fn line_words(
-    inner: &str,
+/// Builds word-level timings from pre-parsed, already-decoded line fragments.
+fn words_from_chunks(
+    chunks: &[Fragment],
     preserve: bool,
     line_start: Option<u64>,
     line_end: Option<u64>,
 ) -> Vec<LyricWord> {
-    if !contains_timed_span(inner) {
-        return Vec::new();
-    }
-    let mut chunks = Vec::new();
-    collect_chunks_in(inner, false, &mut chunks);
-    if !chunks.iter().any(|c| c.timed) {
-        return Vec::new();
-    }
     let mut runs = if preserve {
-        preserve_runs(&chunks)
+        preserve_runs(chunks)
     } else {
-        collapse_runs(&chunks)
+        collapse_runs(chunks)
     };
     runs = attach_loose_space(runs);
     runs = absorb_loose_punctuation(runs);
@@ -579,79 +605,27 @@ fn push_run(runs: &mut Vec<Fragment>, text: &str, chunk: &Fragment) {
     });
 }
 
-fn collect_chunks_in(source: &str, inherited: bool, chunks: &mut Vec<Fragment>) {
-    let mut rest = source;
-    let mut plain = String::new();
-    let mut bg_stack = vec![inherited];
-    while !rest.is_empty() {
-        let Some(lt) = rest.find('<') else {
-            plain.push_str(rest);
-            break;
-        };
-        plain.push_str(&rest[..lt]);
-        let Some(tag_end) = find_tag_end(rest, lt) else {
-            plain.push_str(&rest[lt..]);
-            break;
-        };
-        let tag = &rest[lt..=tag_end];
-        let after = &rest[tag_end + 1..];
-        let bg = *bg_stack.last().unwrap_or(&false);
-        let empty = tag.ends_with("/>");
-        if is_tag_open_at(tag, 0, b"span") {
-            if !empty {
-                flush_plain(&mut plain, chunks, bg);
-                let (inner, next) = match find_close_span(after) {
-                    Some(close_at) => {
-                        let consumed = find_tag_end(after, close_at).map_or(after.len(), |e| e + 1);
-                        (&after[..close_at], &after[consumed..])
-                    }
-                    None => (after, ""),
-                };
-                push_span(tag, inner, chunks, bg);
-                rest = next;
-                continue;
-            }
-            if let Some((start, end)) = span_timing(tag) {
-                flush_plain(&mut plain, chunks, bg);
-                if let Some(value) = attr(tag, "text") {
-                    chunks.push(Fragment {
-                        text: decode_entities(value).into_owned(),
-                        start,
-                        end,
-                        timed: true,
-                        background: bg || is_background(tag),
-                    });
-                }
-                rest = after;
-                continue;
-            }
-        }
-        if tag.as_bytes().get(1) == Some(&b'/') {
-            flush_plain(&mut plain, chunks, bg);
-            if bg_stack.len() > 1 {
-                bg_stack.pop();
-            }
-        } else if !empty {
-            flush_plain(&mut plain, chunks, bg);
-            bg_stack.push(bg || is_background(tag));
-        }
-        if empty && let Some(value) = attr(tag, "text") {
-            plain.push_str(value);
-        }
-        rest = after;
-    }
-    flush_plain(&mut plain, chunks, *bg_stack.last().unwrap_or(&false));
+struct OpenElem {
+    is_span: bool,
+    background: bool,
+    timing: Option<(Option<u64>, Option<u64>)>,
+    chunk_start: usize,
+    has_timed_child: bool,
 }
 
-fn flush_plain(plain: &mut String, chunks: &mut Vec<Fragment>, background: bool) {
-    if plain.is_empty() {
+#[inline]
+fn current_bg(stack: &[OpenElem]) -> bool {
+    stack.last().is_some_and(|f| f.background)
+}
+
+fn push_decoded_plain(raw: &str, background: bool, chunks: &mut Vec<Fragment>) {
+    if raw.is_empty() {
         return;
     }
-    let raw = std::mem::take(plain);
-    let text = match decode_entities(&raw) {
-        std::borrow::Cow::Borrowed(_) => raw,
-        std::borrow::Cow::Owned(decoded) => decoded,
-    };
+    let text = decode_entities(raw).into_owned();
+    if text.is_empty() {
+        return;
+    }
     chunks.push(Fragment {
         text,
         start: None,
@@ -661,29 +635,134 @@ fn flush_plain(plain: &mut String, chunks: &mut Vec<Fragment>, background: bool)
     });
 }
 
-fn push_span(open_tag: &str, inner: &str, chunks: &mut Vec<Fragment>, inherited: bool) {
-    let background = inherited || is_background(open_tag);
-    if let Some((start, end)) = span_timing(open_tag)
-        && !contains_timed_span(inner)
+fn close_open_elem(
+    frame: OpenElem,
+    stack: &mut [OpenElem],
+    chunks: &mut Vec<Fragment>,
+    any_timed: &mut bool,
+) {
+    let mut subtree_timed = frame.has_timed_child;
+    if frame.is_span
+        && let Some((start, end)) = frame.timing
     {
-        let raw = text_nodes(inner);
-        if raw.is_empty() {
-            return;
+        subtree_timed = true;
+        if !frame.has_timed_child && frame.chunk_start < chunks.len() {
+            if chunks.len() == frame.chunk_start + 1 {
+                let leaf = &mut chunks[frame.chunk_start];
+                leaf.start = start;
+                leaf.end = end;
+                leaf.timed = true;
+                leaf.background = frame.background;
+            } else {
+                let total_len: usize = chunks[frame.chunk_start..]
+                    .iter()
+                    .map(|c| c.text.len())
+                    .sum();
+                let mut combined = String::with_capacity(total_len);
+                for c in chunks.drain(frame.chunk_start..) {
+                    combined.push_str(&c.text);
+                }
+                if !combined.is_empty() {
+                    chunks.push(Fragment {
+                        text: combined,
+                        start,
+                        end,
+                        timed: true,
+                        background: frame.background,
+                    });
+                }
+            }
+            *any_timed = true;
         }
-        let text = match decode_entities(&raw) {
-            std::borrow::Cow::Borrowed(_) => raw,
-            std::borrow::Cow::Owned(decoded) => decoded,
-        };
-        chunks.push(Fragment {
-            text,
-            start,
-            end,
-            timed: true,
-            background,
-        });
-        return;
     }
-    collect_chunks_in(inner, background, chunks);
+    if subtree_timed && let Some(parent) = stack.last_mut() {
+        parent.has_timed_child = true;
+    }
+}
+
+/// Single-pass O(W) stack-based parser for a `<p>` line body.
+/// Decodes HTML entities once and resolves leaf timed `<span>` elements without tail rescans.
+fn parse_line_chunks(inner: &str) -> (Vec<Fragment>, bool) {
+    let mut chunks: Vec<Fragment> = Vec::new();
+    let mut stack: Vec<OpenElem> = Vec::new();
+    let mut any_timed = false;
+    let mut rest = inner;
+
+    while !rest.is_empty() {
+        let Some(lt) = rest.find('<') else {
+            push_decoded_plain(rest, current_bg(&stack), &mut chunks);
+            break;
+        };
+        if lt > 0 {
+            push_decoded_plain(&rest[..lt], current_bg(&stack), &mut chunks);
+        }
+        let Some(tag_end) = find_tag_end(rest, lt) else {
+            break;
+        };
+        let tag = &rest[lt..=tag_end];
+        rest = &rest[tag_end + 1..];
+        let bg = current_bg(&stack);
+
+        if tag.as_bytes().get(1) == Some(&b'/') {
+            if is_tag_close_at(tag, 0, b"span") {
+                if let Some(pos) = stack.iter().rposition(|f| f.is_span) {
+                    while stack.len() > pos {
+                        if let Some(frame) = stack.pop() {
+                            close_open_elem(frame, &mut stack, &mut chunks, &mut any_timed);
+                        }
+                    }
+                }
+            } else if stack.last().is_some_and(|f| !f.is_span)
+                && let Some(frame) = stack.pop()
+            {
+                close_open_elem(frame, &mut stack, &mut chunks, &mut any_timed);
+            }
+            continue;
+        }
+
+        let empty = tag.ends_with("/>");
+        let is_span = is_tag_open_at(tag, 0, b"span");
+        let elem_bg = bg || is_background(tag);
+
+        if empty {
+            if is_span && let Some((start, end)) = span_timing(tag) {
+                if let Some(parent) = stack.last_mut() {
+                    parent.has_timed_child = true;
+                }
+                if let Some(value) = attr(tag, "text") {
+                    let decoded = decode_entities(value);
+                    if !decoded.is_empty() {
+                        chunks.push(Fragment {
+                            text: decoded.into_owned(),
+                            start,
+                            end,
+                            timed: true,
+                            background: elem_bg,
+                        });
+                        any_timed = true;
+                    }
+                }
+            } else if let Some(value) = attr(tag, "text") {
+                push_decoded_plain(value, elem_bg, &mut chunks);
+            }
+            continue;
+        }
+
+        let timing = if is_span { span_timing(tag) } else { None };
+        stack.push(OpenElem {
+            is_span,
+            background: elem_bg,
+            timing,
+            chunk_start: chunks.len(),
+            has_timed_child: false,
+        });
+    }
+
+    while let Some(frame) = stack.pop() {
+        close_open_elem(frame, &mut stack, &mut chunks, &mut any_timed);
+    }
+
+    (chunks, any_timed)
 }
 
 /// `ttm:role="x-bg"` or `itunes:vocal="background"`.
@@ -723,24 +802,6 @@ fn span_timing(tag: &str) -> Option<(Option<u64>, Option<u64>)> {
     (start.is_some() || end.is_some()).then_some((start, end))
 }
 
-fn contains_timed_span(source: &str) -> bool {
-    let mut i = 0;
-    while let Some(rel) = source[i..].find('<') {
-        i += rel;
-        if is_tag_open_at(source, i, b"span")
-            && let Some(tag_end) = find_tag_end(source, i)
-        {
-            if span_timing(&source[i..=tag_end]).is_some() {
-                return true;
-            }
-            i = tag_end + 1;
-            continue;
-        }
-        i += 1;
-    }
-    false
-}
-
 #[inline]
 fn is_tag_open_at(source: &str, i: usize, name: &[u8]) -> bool {
     let b = source.as_bytes();
@@ -757,33 +818,6 @@ fn is_tag_close_at(source: &str, i: usize, name: &[u8]) -> bool {
         && b.get(i + 2..i + 2 + name.len())
             .is_some_and(|s| s.eq_ignore_ascii_case(name))
         && is_tag_boundary(b.get(i + 2 + name.len()).copied())
-}
-
-fn find_close_span(source: &str) -> Option<usize> {
-    let mut i = 0;
-    let mut depth = 0i32;
-    while let Some(rel) = source[i..].find('<') {
-        i += rel;
-        if is_tag_open_at(source, i, b"span")
-            && let Some(tag_end) = find_tag_end(source, i)
-        {
-            if !source[i..=tag_end].ends_with("/>") {
-                depth += 1;
-            }
-            i = tag_end + 1;
-            continue;
-        }
-        if is_tag_close_at(source, i, b"span") {
-            if depth == 0 {
-                return Some(i);
-            }
-            depth -= 1;
-            i = find_tag_end(source, i).map_or(i + 1, |e| e + 1);
-            continue;
-        }
-        i += 1;
-    }
-    None
 }
 
 #[cfg(test)]

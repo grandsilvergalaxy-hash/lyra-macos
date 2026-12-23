@@ -161,12 +161,12 @@ pub(crate) fn into_genre(res: RawResource) -> Option<Genre> {
         return None;
     }
     let id = res.id?;
-    let attrs = res.attributes?;
+    let mut attrs = res.attributes?;
     Some(Genre {
         id,
-        name: attrs.name?,
-        parent_id: attrs.parent_id,
-        parent_name: attrs.parent_name,
+        name: attrs.name.take()?,
+        parent_id: attrs.parent_id.take(),
+        parent_name: attrs.parent_name.take(),
     })
 }
 

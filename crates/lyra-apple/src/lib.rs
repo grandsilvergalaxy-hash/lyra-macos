@@ -87,7 +87,7 @@ const ARTIST_TOP_SONGS_CAP: usize = 64;
 const ARTIST_TOP_SONGS_TRACK_LIMIT: usize = 50;
 const ARTIST_TOP_SONGS_MAX_PAGES: usize = 3;
 const LYRICS_TTL: Duration = Duration::from_secs(30 * 60);
-const LYRICS_CAP: usize = 32;
+const LYRICS_CAP: usize = 64;
 
 thread_local! {
     static RETRIES_BLOCKED: Cell<bool> = const { Cell::new(false) };
@@ -203,23 +203,35 @@ struct Timed<K, V> {
     at: Instant,
 }
 
-type CachedRecommendations = Timed<(String, String), Arc<[serde_json::Value]>>;
-
 #[derive(Clone, Default)]
+struct MappedRecommendations {
+    shelves: Arc<[Shelf]>,
+    top_picks_id: Option<Arc<str>>,
+    made_for_you: Arc<[Playlist]>,
+}
+
+type PairKey = (String, String);
+type CachedRecommendations = Timed<PairKey, MappedRecommendations>;
+type CachedGenres = Timed<PairKey, Arc<[Genre]>>;
+type CachedArtistContext = Timed<PairKey, Arc<ArtistContext>>;
+type CachedArtistTopSongs = Timed<PairKey, Arc<[Track]>>;
+type CachedLyrics = Timed<PairKey, Option<Arc<Lyrics>>>;
+
+#[derive(Default)]
 struct ArtistContext {
-    albums: Vec<Album>,
-    top_songs: Vec<Track>,
+    albums: Arc<[Album]>,
+    top_songs: Arc<[Track]>,
 }
 
 #[derive(Default)]
 struct CatalogCache {
-    genres: Option<Timed<(String, String), Vec<Genre>>>,
-    station_genres: Option<Timed<String, Vec<StationGenre>>>,
+    genres: Option<CachedGenres>,
+    station_genres: Option<Timed<String, Arc<[StationGenre]>>>,
     recommendations_epoch: u64,
     recommendations: Option<CachedRecommendations>,
-    artist_context: Vec<Timed<(String, String), ArtistContext>>,
-    artist_top_songs: Vec<Timed<(String, String), Vec<Track>>>,
-    lyrics: Vec<Timed<(String, String), Lyrics>>,
+    artist_context: Vec<CachedArtistContext>,
+    artist_top_songs: Vec<CachedArtistTopSongs>,
+    lyrics: Vec<CachedLyrics>,
 }
 
 impl CatalogCache {
@@ -570,69 +582,72 @@ impl AppleMusic {
     // ── Cache accessors ──────────────────────────────────────────────────────
 
     pub(crate) fn cached_genres(&self, sf: &str, tag: &str) -> Option<Vec<Genre>> {
-        let cache = lock(&self.inner.cache);
-        let e = cache.genres.as_ref()?;
-        (e.key.0 == sf && e.key.1 == tag && e.at.elapsed() < GENRES_TTL).then(|| e.value.clone())
+        let shared = {
+            let cache = lock(&self.inner.cache);
+            let e = cache.genres.as_ref()?;
+            (e.key.0 == sf && e.key.1 == tag && e.at.elapsed() < GENRES_TTL)
+                .then(|| Arc::clone(&e.value))?
+        };
+        Some(shared.to_vec())
     }
 
     pub(crate) fn cached_genre(&self, sf: &str, tag: &str, id: &str) -> Option<Genre> {
-        let cache = lock(&self.inner.cache);
-        let e = cache.genres.as_ref()?;
-        if e.key.0 == sf && e.key.1 == tag && e.at.elapsed() < GENRES_TTL {
-            e.value.iter().find(|g| g.id == id).cloned()
-        } else {
-            None
-        }
+        let shared = {
+            let cache = lock(&self.inner.cache);
+            let e = cache.genres.as_ref()?;
+            (e.key.0 == sf && e.key.1 == tag && e.at.elapsed() < GENRES_TTL)
+                .then(|| Arc::clone(&e.value))?
+        };
+        shared.iter().find(|g| g.id == id).cloned()
     }
 
     pub(crate) fn cache_genres(&self, sf: &str, tag: &str, genres: &[Genre]) {
+        let shared: Arc<[Genre]> = genres.to_vec().into();
         lock(&self.inner.cache).genres = Some(Timed {
             key: (sf.to_string(), tag.to_string()),
-            value: genres.to_vec(),
+            value: shared,
             at: Instant::now(),
         });
     }
 
     pub(crate) fn cached_station_genres(&self, sf: &str) -> Option<Vec<StationGenre>> {
-        let cache = lock(&self.inner.cache);
-        let e = cache.station_genres.as_ref()?;
-        (e.key == sf && e.at.elapsed() < STATION_GENRES_TTL).then(|| e.value.clone())
+        let shared = {
+            let cache = lock(&self.inner.cache);
+            let e = cache.station_genres.as_ref()?;
+            (e.key == sf && e.at.elapsed() < STATION_GENRES_TTL).then(|| Arc::clone(&e.value))?
+        };
+        Some(shared.to_vec())
     }
 
     pub(crate) fn cache_station_genres(&self, sf: &str, genres: &[StationGenre]) {
+        let shared: Arc<[StationGenre]> = genres.to_vec().into();
         lock(&self.inner.cache).station_genres = Some(Timed {
             key: sf.to_string(),
-            value: genres.to_vec(),
+            value: shared,
             at: Instant::now(),
         });
     }
 
-    fn cached_recommendations(&self, sf: &str, tag: &str) -> Option<Arc<[serde_json::Value]>> {
+    fn cached_recommendations(&self, sf: &str, tag: &str) -> Option<MappedRecommendations> {
         let cache = lock(&self.inner.cache);
         let e = cache.recommendations.as_ref()?;
         (e.key.0 == sf && e.key.1 == tag && e.at.elapsed() < RECOMMENDATIONS_TTL)
-            .then(|| Arc::clone(&e.value))
+            .then(|| e.value.clone())
     }
 
-    fn cache_recommendations(
-        &self,
-        epoch: u64,
-        sf: &str,
-        tag: &str,
-        recs: impl Into<Arc<[serde_json::Value]>>,
-    ) {
+    fn cache_recommendations(&self, epoch: u64, sf: &str, tag: &str, recs: MappedRecommendations) {
         let mut cache = lock(&self.inner.cache);
         if cache.recommendations_epoch != epoch {
             return;
         }
         cache.recommendations = Some(Timed {
             key: (sf.to_string(), tag.to_string()),
-            value: recs.into(),
+            value: recs,
             at: Instant::now(),
         });
     }
 
-    fn cached_artist_context(&self, sf: &str, artist_id: &str) -> Option<ArtistContext> {
+    fn cached_artist_context(&self, sf: &str, artist_id: &str) -> Option<Arc<ArtistContext>> {
         lru_get(
             &mut lock(&self.inner.cache).artist_context,
             sf,
@@ -641,26 +656,17 @@ impl AppleMusic {
         )
     }
 
-    fn cache_artist_context(
-        &self,
-        sf: &str,
-        artist_id: &str,
-        albums: &[Album],
-        top_songs: &[Track],
-    ) {
+    fn cache_artist_context(&self, sf: &str, artist_id: &str, ctx: Arc<ArtistContext>) {
         lru_put(
             &mut lock(&self.inner.cache).artist_context,
             sf,
             artist_id,
-            ArtistContext {
-                albums: albums.to_vec(),
-                top_songs: top_songs.to_vec(),
-            },
+            ctx,
             ARTIST_ALBUMS_CAP,
         );
     }
 
-    fn cached_artist_top_songs(&self, sf: &str, artist_id: &str) -> Option<Vec<Track>> {
+    fn cached_artist_top_songs(&self, sf: &str, artist_id: &str) -> Option<Arc<[Track]>> {
         lru_get(
             &mut lock(&self.inner.cache).artist_top_songs,
             sf,
@@ -669,17 +675,17 @@ impl AppleMusic {
         )
     }
 
-    fn cache_artist_top_songs(&self, sf: &str, artist_id: &str, tracks: &[Track]) {
+    fn cache_artist_top_songs(&self, sf: &str, artist_id: &str, tracks: Arc<[Track]>) {
         lru_put(
             &mut lock(&self.inner.cache).artist_top_songs,
             sf,
             artist_id,
-            tracks.to_vec(),
+            tracks,
             ARTIST_TOP_SONGS_CAP,
         );
     }
 
-    fn cached_lyrics(&self, sf: &str, track_id: &str) -> Option<Lyrics> {
+    fn cached_lyrics(&self, sf: &str, track_id: &str) -> Option<Option<Arc<Lyrics>>> {
         lru_get(
             &mut lock(&self.inner.cache).lyrics,
             sf,
@@ -688,12 +694,12 @@ impl AppleMusic {
         )
     }
 
-    fn cache_lyrics(&self, sf: &str, track_id: &str, lyrics: &Lyrics) {
+    fn cache_lyrics(&self, sf: &str, track_id: &str, lyrics: Option<Arc<Lyrics>>) {
         lru_put(
             &mut lock(&self.inner.cache).lyrics,
             sf,
             track_id,
-            lyrics.clone(),
+            lyrics,
             LYRICS_CAP,
         );
     }
@@ -1074,9 +1080,10 @@ impl AppleMusic {
         Ok(map::into_charts(env))
     }
 
-    /// Loads, deduplicates, and expands `/v1/me/recommendations`, caching as `Arc<[Value]>`
-    /// so Home → Made for You shares the recommendation tree with zero deep cloning.
-    fn load_recommendations(&self) -> lyra_core::Result<Arc<[serde_json::Value]>> {
+    /// Loads, deduplicates, expands, and maps `/v1/me/recommendations`, caching mapped
+    /// `Arc<[Shelf]>` and `Arc<[Playlist]>` directly so cache hits never re-deserialize
+    /// `serde_json::Value` trees.
+    fn load_recommendations(&self) -> lyra_core::Result<MappedRecommendations> {
         let epoch = lock(&self.inner.cache).recommendations_epoch;
         let sf = self.storefront()?;
         let tag = self.locale_tag()?;
@@ -1106,11 +1113,17 @@ impl AppleMusic {
         };
         map::dedupe_recommendations(&mut recs);
         self.expand_recommendations_parallel(&mut recs)?;
-        let shared: Arc<[serde_json::Value]> = recs.into();
-        if !shared.is_empty() {
-            self.cache_recommendations(epoch, &sf, &tag, Arc::clone(&shared));
+        let non_empty = !recs.is_empty();
+        let mapped = MappedRecommendations {
+            shelves: map::map_recommendation_list(&recs).into(),
+            top_picks_id: map::top_picks_recommendation_id(&recs).map(Arc::from),
+            made_for_you: library_artists::recommendation_made_for_you_playlists(&recs).into(),
+        };
+        drop(recs);
+        if non_empty {
+            self.cache_recommendations(epoch, &sf, &tag, mapped.clone());
         }
-        Ok(shared)
+        Ok(mapped)
     }
 
     fn expand_recommendations_parallel(
@@ -1202,10 +1215,7 @@ impl AppleMusic {
         });
         let mut rec_err = None;
         let (mut shelves, top_picks_id) = match recs {
-            Ok(recs) => (
-                map::map_recommendation_list(&recs),
-                map::top_picks_recommendation_id(&recs),
-            ),
+            Ok(mapped) => (mapped.shelves.to_vec(), mapped.top_picks_id),
             Err(lyra_core::Error::SessionExpired) => return Err(lyra_core::Error::SessionExpired),
             Err(err) => {
                 log::warn!("home recommendations unavailable: {err}");
@@ -1258,19 +1268,20 @@ impl AppleMusic {
         sf: &str,
         artist_id: &str,
         album_id: &str,
-    ) -> (Vec<Album>, Vec<Track>) {
-        let filter = |albums: Vec<Album>| {
+    ) -> (Vec<Album>, Arc<[Track]>) {
+        let filter_slice = |albums: &[Album]| -> Vec<Album> {
             albums
-                .into_iter()
+                .iter()
                 .filter(|a| a.id != album_id && !a.title.is_empty())
                 .take(24)
+                .cloned()
                 .collect()
         };
         if let Some(cached) = self.cached_artist_context(sf, artist_id) {
-            return (filter(cached.albums), cached.top_songs);
+            return (filter_slice(&cached.albums), Arc::clone(&cached.top_songs));
         }
         let Ok(id) = path_id(artist_id) else {
-            return (Vec::new(), Vec::new());
+            return (Vec::new(), Arc::from([]));
         };
         let Ok(page) = self.get_query_typed::<ApiPage<RawResource>>(
             &format!("/v1/catalog/{sf}/artists/{id}"),
@@ -1280,7 +1291,7 @@ impl AppleMusic {
                 ("views", "full-albums,top-songs"),
             ],
         ) else {
-            return (Vec::new(), Vec::new());
+            return (Vec::new(), Arc::from([]));
         };
         let Some((albums, top_songs)) = page
             .data
@@ -1288,12 +1299,24 @@ impl AppleMusic {
             .next()
             .and_then(map::into_artist_albums_and_top_songs)
         else {
-            return (Vec::new(), Vec::new());
+            return (Vec::new(), Arc::from([]));
         };
+        let top_songs: Arc<[Track]> = top_songs.into();
         if !albums.is_empty() || !top_songs.is_empty() {
-            self.cache_artist_context(sf, artist_id, &albums, &top_songs);
+            let more_by = filter_slice(&albums);
+            let ctx = Arc::new(ArtistContext {
+                albums: albums.into(),
+                top_songs: Arc::clone(&top_songs),
+            });
+            self.cache_artist_context(sf, artist_id, ctx);
+            return (more_by, top_songs);
         }
-        (filter(albums), top_songs)
+        let more_by = albums
+            .into_iter()
+            .filter(|a| a.id != album_id && !a.title.is_empty())
+            .take(24)
+            .collect();
+        (more_by, top_songs)
     }
 
     fn extend_tracks(&self, next: Option<&str>, tracks: &mut Vec<Track>) -> lyra_core::Result<()> {
@@ -1329,7 +1352,7 @@ impl AppleMusic {
             .as_mut()
             .and_then(|r| r.tracks.next.take());
         let mut album = map::into_album(resource, true).ok_or(lyra_core::Error::NotFound)?;
-        let mut top_songs = Vec::new();
+        let mut top_songs: Arc<[Track]> = Arc::from([]);
         match (tracks_next.as_deref(), album.artist_id.as_deref()) {
             (Some(next), Some(artist_id)) => {
                 let album_id = &album.id;
@@ -1338,7 +1361,10 @@ impl AppleMusic {
                         spawn_inheriting(s, || self.artist_context(&sf, artist_id, album_id));
                     let mut extra = Vec::new();
                     let tracks_res = self.extend_tracks(Some(next), &mut extra).map(|()| extra);
-                    (tracks_res, ctx_h.join().unwrap_or_default())
+                    (
+                        tracks_res,
+                        ctx_h.join().unwrap_or_else(|_| (Vec::new(), Arc::from([]))),
+                    )
                 });
                 album.tracks.extend(tracks_res?);
                 album.more_by = more_by;
@@ -1563,7 +1589,11 @@ impl Catalog for AppleMusic {
         }
         let artist = map::into_artist(resource).ok_or(lyra_core::Error::NotFound)?;
         if !artist.albums.is_empty() || !artist.top_songs.is_empty() {
-            self.cache_artist_context(&sf, &artist.id, &artist.albums, &artist.top_songs);
+            let ctx = Arc::new(ArtistContext {
+                albums: artist.albums.clone().into(),
+                top_songs: artist.top_songs.clone().into(),
+            });
+            self.cache_artist_context(&sf, &artist.id, ctx);
         }
         Ok(artist)
     }
@@ -1576,7 +1606,7 @@ impl Catalog for AppleMusic {
         let sf = self.storefront()?;
         let encoded = path_id(raw_id)?;
         if let Some(cached) = self.cached_artist_top_songs(&sf, &encoded) {
-            return Ok(cached);
+            return Ok(cached.to_vec());
         }
         let tag = self.locale_tag()?;
         let pairs = locale::catalog_pairs(&tag, &[("limit", "30")]);
@@ -1644,7 +1674,8 @@ impl Catalog for AppleMusic {
                 }
             }
         }
-        self.cache_artist_top_songs(&sf, &encoded, &out);
+        let shared: Arc<[Track]> = out.clone().into();
+        self.cache_artist_top_songs(&sf, &encoded, shared);
         Ok(out)
     }
 
@@ -1655,16 +1686,26 @@ impl Catalog for AppleMusic {
         let sf = self.storefront()?;
         let id = path_id(track_id)?;
         if let Some(cached) = self.cached_lyrics(&sf, &id) {
-            return Ok(cached);
+            return cached
+                .map(|lyrics| (*lyrics).clone())
+                .ok_or(lyra_core::Error::NotFound);
         }
-        let parsed = fetch_lyrics(|kind| {
+        match fetch_lyrics(|kind| {
             self.get_catalog_typed(
                 &format!("/v1/catalog/{sf}/songs/{id}/{kind}"),
                 &[("extend", "ttmlLocalizations")],
             )
-        })?;
-        self.cache_lyrics(&sf, &id, &parsed);
-        Ok(parsed)
+        }) {
+            Ok(parsed) => {
+                self.cache_lyrics(&sf, &id, Some(Arc::new(parsed.clone())));
+                Ok(parsed)
+            }
+            Err(lyra_core::Error::NotFound) => {
+                self.cache_lyrics(&sf, &id, None);
+                Err(lyra_core::Error::NotFound)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn library_playlists(&self) -> lyra_core::Result<Vec<Playlist>> {
@@ -1796,8 +1837,8 @@ impl Catalog for AppleMusic {
             });
             (recs_res, library_res)
         });
-        Ok(library_artists::made_for_you_playlists(
-            &recs_res?,
+        Ok(library_artists::merge_made_for_you_with_library(
+            &recs_res?.made_for_you,
             &library_res?,
         ))
     }
@@ -1964,6 +2005,8 @@ fn env_proxy() -> Option<ureq::Proxy> {
 pub(crate) fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .proxy(env_proxy())
+        .max_idle_connections(32)
+        .max_idle_connections_per_host(8)
         .timeout_resolve(Some(Duration::from_secs(4)))
         .timeout_connect(Some(Duration::from_secs(4)))
         .timeout_send_request(Some(Duration::from_secs(10)))
@@ -4233,6 +4276,66 @@ mod network_and_cache_tests {
         server.clear_requests();
         let cached = client.artist_top_songs("partial-artist").unwrap();
         assert_eq!(cached.len(), 50);
+        assert_eq!(server.total_requests(), 0);
+    }
+
+    #[test]
+    fn lyrics_cache_stores_not_found_negatively_without_caching_transient_errors() {
+        let sf_json = fixture("storefront.json");
+        let flaky_fail = Arc::new(AtomicBool::new(true));
+        let flaky_bg = Arc::clone(&flaky_fail);
+        let server = FakeAmp::start(move |_, path, _| {
+            if path.starts_with("/v1/storefronts/") {
+                Some((200, sf_json.clone()))
+            } else if path.contains("/songs/missing-track/") {
+                Some((404, "{}".into()))
+            } else if path.contains("/songs/flaky-track/") {
+                if flaky_bg.load(Ordering::SeqCst) {
+                    Some((500, "{}".into()))
+                } else {
+                    Some((
+                        200,
+                        r#"{"data":[{"attributes":{"ttml":"<p begin='0s'>Recovered</p>"}}]}"#
+                            .into(),
+                    ))
+                }
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        let _ = client.locale_tag().unwrap();
+        server.clear_requests();
+        forbid_retries_on_this_thread();
+
+        // First lookup tries syllable-lyrics then lyrics -> 404 -> cached negatively.
+        assert!(matches!(
+            client.lyrics("missing-track"),
+            Err(lyra_core::Error::NotFound)
+        ));
+        assert_eq!(server.count_matching("/songs/missing-track/"), 2);
+
+        // Second lookup hits negative cache with ZERO HTTP requests.
+        server.clear_requests();
+        assert!(matches!(
+            client.lyrics("missing-track"),
+            Err(lyra_core::Error::NotFound)
+        ));
+        assert_eq!(server.total_requests(), 0);
+
+        // Transient 500 error is returned and NOT negatively cached, so retry succeeds & caches.
+        assert!(matches!(
+            client.lyrics("flaky-track"),
+            Err(lyra_core::Error::Network(_))
+        ));
+        flaky_fail.store(false, Ordering::SeqCst);
+        let recovered = client.lyrics("flaky-track").unwrap();
+        assert_eq!(recovered.lines[0].text, "Recovered");
+        server.clear_requests();
+        assert_eq!(
+            client.lyrics("flaky-track").unwrap().lines[0].text,
+            "Recovered"
+        );
         assert_eq!(server.total_requests(), 0);
     }
 }
