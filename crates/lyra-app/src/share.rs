@@ -115,7 +115,7 @@ pub fn song_link(
     if music_video {
         return resource_link(storefront_raw, "music-video", song_id, song_title);
     }
-    if let Some(album_id) = album_id.map(str::trim).filter(|id| !id.is_empty()) {
+    if let Some(album_id) = album_id.map(str::trim).filter(|id| is_public(id)) {
         let slug_source = if album_title.trim().is_empty() {
             song_title
         } else {
@@ -129,9 +129,18 @@ pub fn song_link(
     resource_link(storefront_raw, "song", song_id, song_title)
 }
 
+/// False for what exists only in one account's library: `i.` songs, `l.` albums, `p.` playlists
+/// and `r.` artists. Apple's own playlists start with `pl.`.
+fn is_public(id: &str) -> bool {
+    !id.is_empty()
+        && !["i.", "l.", "p.", "r."]
+            .iter()
+            .any(|own| id.starts_with(own))
+}
+
 fn resource_link(storefront_raw: &str, kind: &str, id: &str, title: &str) -> Option<String> {
     let id = id.trim();
-    if id.is_empty() {
+    if !is_public(id) {
         return None;
     }
     let mut url = format!(
@@ -163,6 +172,18 @@ fn encode_segment(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_only_one_account_has_gets_no_link() {
+        assert_eq!(playlist_link("us", "p.abc", "Mine"), None);
+        assert_eq!(album_link("us", "l.abc", "Upload"), None);
+        assert!(playlist_link("us", "pl.abc", "Apple's").is_some());
+        let song = song_link("us", "9", "Signal", Some("l.abc"), "Upload", false);
+        assert_eq!(
+            song.as_deref(),
+            Some("https://music.apple.com/us/song/signal/9")
+        );
+    }
 
     #[test]
     fn links_cover_each_kind_and_album_tracks_use_the_song_query() {

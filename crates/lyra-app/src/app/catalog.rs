@@ -634,6 +634,7 @@ impl Lyra {
             Page::Library(LibTab::Recent) => self.load_recent(),
             Page::Library(LibTab::Artists) => {
                 self.load_library_artists();
+                self.open_first_library_artist();
                 if let Some(id) = self.library_artist_id.clone() {
                     self.load_library_artist(&id);
                 }
@@ -1498,21 +1499,20 @@ impl Lyra {
             },
             |s| {
                 s.lib_view_cache.get_mut().clear();
-                let pick = s.library_artist_id.is_none().then(|| {
-                    s.lib_artists.ready().and_then(|list| {
-                        crate::sort::first_artist_id(
-                            list,
-                            s.library_sort.artists,
-                            s.library_sort.artists_desc,
-                        )
-                        .map(str::to_string)
-                    })
-                });
-                if let Some(Some(id)) = pick {
-                    s.select_library_artist(&id);
-                }
+                s.open_first_library_artist();
             },
         );
+    }
+
+    fn open_first_library_artist(&mut self) {
+        let sort = &self.library_sort;
+        let first = self.library_artist_id.is_none().then(|| {
+            let list = self.lib_artists.ready()?;
+            crate::sort::first_artist_id(list, sort.artists, sort.artists_desc).map(str::to_string)
+        });
+        if let Some(Some(id)) = first {
+            self.select_library_artist(&id);
+        }
     }
 
     pub fn select_library_artist(&mut self, id: &str) {
@@ -2543,6 +2543,8 @@ mod tests {
         let failed = || "offline".to_string();
         let mut app = Lyra::new(Backend::mock(), Saved::default());
         app.sync = true;
+        // The saved list of the last run is there before Apple answers.
+        app.lib_artists = Load::Ready(app.be.catalog.library_artists().unwrap());
         app.go(Page::Library(LibTab::Artists));
         let id = app.library_artist_id.clone().unwrap();
         app.lib_artist_detail

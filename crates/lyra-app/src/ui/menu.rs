@@ -175,7 +175,9 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
                 ]);
             }
             push_library_share(
+                s,
                 &mut v,
+                target,
                 s.track_in_library(track),
                 !track.id.trim().is_empty(),
             );
@@ -200,7 +202,13 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
                 v.extend([Line::Sep, item("artist", "Go to Artist")]);
             }
             v.extend([Line::Sep, item("add", "Add to Playlist")]);
-            push_library_share(&mut v, s.album_id_in_library(id), !id.trim().is_empty());
+            push_library_share(
+                s,
+                &mut v,
+                target,
+                s.album_id_in_library(id),
+                !id.trim().is_empty(),
+            );
             v
         }
         MenuTarget::Playlist(id) => {
@@ -234,12 +242,18 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
             if s.has_custom_order(id) {
                 v.extend([Line::Sep, item("reset", "Restore Apple Music Order")]);
             }
-            push_library_share(&mut v, s.playlist_id_in_library(id), !id.trim().is_empty());
+            push_library_share(
+                s,
+                &mut v,
+                target,
+                s.playlist_id_in_library(id),
+                !id.trim().is_empty(),
+            );
             v
         }
         MenuTarget::Artist(_) => {
             let mut v = vec![item("station", "Create Station")];
-            push_library_share(&mut v, true, false);
+            push_library_share(s, &mut v, target, true, false);
             v
         }
         MenuTarget::Player => {
@@ -276,30 +290,19 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
             .active
             .as_ref()
             .is_some_and(|active| active.pin == pin);
+        // Whether one that is not loaded yet has any is found out on the click.
         let ready = match target {
             MenuTarget::Track { track, .. } => downloadable_song(track),
             MenuTarget::Album(id) => s
                 .albums
                 .get(id)
                 .and_then(Load::ready)
-                .or_else(|| {
-                    s.albums
-                        .values()
-                        .filter_map(Load::ready)
-                        .find(|album| &album.id == id)
-                })
-                .is_some_and(|album| album.tracks.iter().any(downloadable_song)),
+                .is_none_or(|album| album.tracks.iter().any(downloadable_song)),
             MenuTarget::Playlist(id) => s
                 .playlists
                 .get(id)
                 .and_then(Load::ready)
-                .or_else(|| {
-                    s.playlists
-                        .values()
-                        .filter_map(Load::ready)
-                        .find(|playlist| &playlist.id == id)
-                })
-                .is_some_and(|playlist| playlist.tracks.iter().any(downloadable_song)),
+                .is_none_or(|playlist| playlist.tracks.iter().any(downloadable_song)),
             _ => true,
         };
         if downloading || ready || stored.is_some() {
@@ -319,16 +322,26 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
     lines
 }
 
-/// "Add to Library" only when the resource is not already in the library.
-/// "Copy Link" is always offered. Apple documents no remove-from-library call.
-fn push_library_share(v: &mut Vec<Line>, in_library: bool, can_add: bool) {
-    if !v.is_empty() {
+/// "Add to Library" only when the resource is not already in the library, and "Copy Link" when
+/// others can open it. Apple documents no remove-from-library call.
+fn push_library_share(
+    s: &Lyra,
+    v: &mut Vec<Line>,
+    target: &MenuTarget,
+    in_library: bool,
+    can_add: bool,
+) {
+    let mut add = Vec::new();
+    if can_add && !in_library {
+        add.push(item("add-lib", "Add to Library"));
+    }
+    if share_url(s, target).is_some() {
+        add.push(item("share", "Copy Link"));
+    }
+    if !v.is_empty() && !add.is_empty() {
         v.push(Line::Sep);
     }
-    if can_add && !in_library {
-        v.push(item("add-lib", "Add to Library"));
-    }
-    v.push(item("share", "Copy Link"));
+    v.append(&mut add);
 }
 
 fn playlist_len(s: &Lyra, id: &str) -> usize {
@@ -358,47 +371,17 @@ fn tracks_for(s: &Lyra, target: &MenuTarget) -> Vec<Track> {
     }
 }
 
-/// Runs `then` with the target's songs. A card or row knows only the album or playlist it stands
-/// for, so the songs of one that was never opened are loaded first.
+/// Runs `then` with the target's songs, once they are loaded.
 fn with_tracks(
     s: &mut Lyra,
     target: &MenuTarget,
     then: impl FnOnce(&mut Lyra, Vec<Track>) + Send + 'static,
 ) {
-    let tracks = tracks_for(s, target);
-    let (album, id) = match target {
-        MenuTarget::Album(id) => (true, id.clone()),
-        MenuTarget::Playlist(id) => (false, id.clone()),
-        _ => return then(s, tracks),
-    };
-    if !tracks.is_empty() {
-        return then(s, tracks);
-    }
-    let epoch = s.catalog_gen;
-    s.spawn(
-        "menu songs",
-        move |be| {
-            if album {
-                be.catalog.album(&id).map(|a| (id, a.tracks))
-            } else {
-                be.catalog.playlist(&id).map(|p| (id, p.tracks))
-            }
-        },
-        move |s, loaded| {
-            match loaded {
-                _ if epoch != s.catalog_gen => return false,
-                Ok((id, tracks)) => {
-                    let tracks = match s.track_order.get(&id) {
-                        Some(order) => crate::app::apply_track_order(tracks, order),
-                        None => tracks,
-                    };
-                    then(s, tracks);
-                }
-                Err(e) => s.show_error_toast(e.to_string()),
-            }
-            true
-        },
-    );
+    let loaded = target.clone();
+    s.once_loaded(target, move |s| {
+        let tracks = tracks_for(s, &loaded);
+        then(s, tracks);
+    });
 }
 
 /// Carries out the picked line.
@@ -415,7 +398,10 @@ pub fn run(s: &mut Lyra, tx: &mut Tx, target: &MenuTarget, id: &str) {
             };
             s.edit_queue(*k, id, edit);
         }
-        ("download", target) => s.pin_target(target),
+        ("download", target) => {
+            let loaded = target.clone();
+            s.once_loaded(target, move |s| s.pin_target(&loaded));
+        }
         ("remove-download", target) => {
             if let Some(pin) = crate::app::downloads::pin_for(target) {
                 s.remove_download(pin);
@@ -782,7 +768,7 @@ mod tests {
     }
 
     #[test]
-    fn library_membership_hides_add_and_share_stays() {
+    fn library_membership_hides_add_and_only_public_things_are_shared() {
         let mut s = Lyra::new(crate::backend::Backend::mock(), Default::default());
         let saved = Track {
             id: "1".into(),
@@ -839,7 +825,7 @@ mod tests {
         );
         let owned = lines(&s, &MenuTarget::Playlist("p.mine".into()));
         assert!(!ids(&owned).contains(&"add-lib"));
-        assert!(ids(&owned).contains(&"share"));
+        assert!(!ids(&owned).contains(&"share"), "nobody else can open it");
         assert!(ids(&owned).contains(&"find-duplicates"));
         assert!(titles(&owned).contains(&"Find Duplicates…".to_string()));
 

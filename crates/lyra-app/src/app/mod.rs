@@ -21,7 +21,7 @@ use crate::queue::{Queue, Start};
 use crate::sort::{LibrarySort, LibraryViewCache};
 use crate::tray::TrayController;
 use crate::ui::add_playlist::AddPlaylistMenu;
-use crate::ui::menu::{OpenMenu, RowDrag};
+use crate::ui::menu::{MenuTarget, OpenMenu, RowDrag};
 use crate::ui::mini::MiniState;
 use crate::ui::new_playlist::NewPlaylistEditor;
 
@@ -162,6 +162,8 @@ pub enum PendingPlay {
     /// Songs `lyra` in a terminal asked for by ID, still being looked up.
     Remote(u64),
 }
+
+type AfterLoad = Box<dyn FnOnce(&mut Lyra) + Send>;
 
 /// Severity / styling category of a transient toast notification.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -339,6 +341,8 @@ pub struct Lyra {
     /// Why a station did not start, shown on Radio and the playbar.
     pub station_notice: Option<String>,
     pub pending_play: Option<PendingPlay>,
+    /// What to do with albums and playlists once they are loaded.
+    after_load: Vec<(MenuTarget, AfterLoad)>,
 
     pub query: TextEdit,
     pub recent_searches: Vec<String>,
@@ -451,7 +455,7 @@ pub struct Lyra {
     last_prefetched_ids: Vec<String>,
     /// Bumped when the Apple account changes. In-flight catalog calls carry the old
     /// value and their results are dropped.
-    pub(crate) catalog_gen: u64,
+    catalog_gen: u64,
     /// Session expiry is applied once. A following 401 must not sign out again.
     session_expired: bool,
     /// Consecutive `status()` failures for the current `play_seq`.
@@ -673,6 +677,7 @@ impl Lyra {
             recommender,
             station_notice: None,
             pending_play: None,
+            after_load: Vec::new(),
             query: TextEdit::new(""),
             recent_searches: saved.recent_searches.clone(),
             suggestions: SearchSuggestions::default(),

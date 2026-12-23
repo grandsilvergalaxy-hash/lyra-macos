@@ -19,7 +19,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A radio station continues when its next songs arrive after the last one ended.
 - Signing out also removes the account's queue, playlists and hidden songs from the window.
 - Adding something to your library while Songs is loading no longer leaves Songs loading for good.
-- Play Next, Play Last and Add to Playlist work for an album or playlist you have not opened yet.
+- Play Next, Play Last, Add to Playlist and Download work for an album or playlist you have not opened yet.
+- Copy Link is no longer offered for playlists and uploads that only your account can open.
 - Covers that failed to load come back once your internet does.
 - Try Again works for artists in your library, and New, genres and search categories have the button too.
 

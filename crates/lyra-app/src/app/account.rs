@@ -804,6 +804,7 @@ impl Lyra {
         self.startup.clear();
         self.catalog_gen = self.catalog_gen.wrapping_add(1);
         self.pending_play = None;
+        self.after_load.clear();
         self.session_playlists.clear();
         self.duplicates = None;
         self.last_hidden_duplicates = None;

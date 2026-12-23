@@ -558,8 +558,9 @@ fn artist_panes(s: &Lyra, all: &[lyra_core::Artist], shown: &[usize], w: f32, t:
     } else {
         // A filter that hides the open artist leaves it open: no other one is loaded.
         let detail = match s.library_artist_id.as_deref() {
-            Some(id) if !shown.is_empty() => artist_detail(s, id, detail_w, t),
-            _ => empty_filter(t),
+            _ if shown.is_empty() => empty_filter(t),
+            Some(id) => artist_detail(s, id, detail_w, t),
+            None => pages::loading("artist-lib-loading", t),
         };
         let detail_pane = el()
             .key("artist-detail-pane")

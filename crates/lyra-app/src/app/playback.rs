@@ -8,6 +8,7 @@ use rune::Tx;
 
 use super::{LibTab, Load, Lyra, Page, Panel, PendingPlay};
 use crate::queue::{QueueEdit, Repeat, Start};
+use crate::ui::menu::MenuTarget;
 
 /// Status polls that fail in a row before the transport is shown as stopped.
 const STATUS_FAILURES: u8 = 3;
@@ -225,9 +226,43 @@ impl Lyra {
         }
     }
 
+    /// Runs `then` once the target's album or playlist is loaded. A card or row stands for one
+    /// that may never have been opened.
+    pub fn once_loaded(
+        &mut self,
+        target: &MenuTarget,
+        then: impl FnOnce(&mut Self) + Send + 'static,
+    ) {
+        match target {
+            MenuTarget::Album(id) => self.load_album(id),
+            MenuTarget::Playlist(id) => self.load_playlist(id),
+            _ => {}
+        }
+        self.after_load.push((target.clone(), Box::new(then)));
+        self.run_after_load();
+    }
+
+    fn run_after_load(&mut self) {
+        for (target, then) in std::mem::take(&mut self.after_load) {
+            let (loading, failed) = match &target {
+                MenuTarget::Album(id) => load_state(self.albums.get(id)),
+                MenuTarget::Playlist(id) => load_state(self.playlists.get(id)),
+                _ => (false, None),
+            };
+            if loading {
+                self.after_load.push((target, then));
+            } else if let Some(err) = failed {
+                self.show_error_toast(err);
+            } else {
+                then(self);
+            }
+        }
+    }
+
     /// Starts a waiting play request once its album or playlist has finished loading.
     /// A failed load drops the request.
     pub(super) fn resume_pending_play(&mut self) {
+        self.run_after_load();
         let ready = match &self.pending_play {
             Some(PendingPlay::Album { id, start }) => match self.albums.get(id) {
                 Some(Load::Loading) => return,
@@ -1314,6 +1349,15 @@ impl Lyra {
             return true;
         }
         changed
+    }
+}
+
+/// Whether it is still loading, and why it failed.
+fn load_state<T>(load: Option<&Load<T>>) -> (bool, Option<String>) {
+    match load {
+        Some(Load::Loading) => (true, None),
+        Some(Load::Failed(err)) => (false, Some(err.clone())),
+        _ => (false, None),
     }
 }
 
