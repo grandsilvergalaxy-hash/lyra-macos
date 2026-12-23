@@ -152,13 +152,6 @@ pub struct LoudnessMeter {
     momentary_ring: [f64; 4],
     momentary_pos: usize,
     steps_completed: u64,
-    /// Ring of last 30 sub-block energies (3.0 s short-term window).
-    short_ring: [f64; 30],
-    short_pos: usize,
-    /// Latest 400 ms momentary loudness in LUFS.
-    last_momentary_lufs: Option<f32>,
-    /// Latest 3.0 s short-term loudness in LUFS.
-    last_short_term_lufs: Option<f32>,
     /// Fixed-size 0.05 LU histogram over `[-70.0, +20.0)` LUFS storing `(block_count, energy_sum)`.
     hist: Vec<(u64, f64)>,
     abs_gated_count: u64,
@@ -185,10 +178,6 @@ impl LoudnessMeter {
             momentary_ring: [0.0; 4],
             momentary_pos: 0,
             steps_completed: 0,
-            short_ring: [0.0; 30],
-            short_pos: 0,
-            last_momentary_lufs: None,
-            last_short_term_lufs: None,
             hist: vec![(0, 0.0); HIST_BINS],
             abs_gated_count: 0,
             abs_gated_energy: 0.0,
@@ -204,28 +193,6 @@ impl LoudnessMeter {
             let mut frame_energy = 0.0;
             for (c, &raw) in frame.iter().enumerate() {
                 let x = f64::from(raw) / FULL_SCALE;
-                let abs = x.abs();
-                if abs > self.peak {
-                    self.peak = abs;
-                }
-                let w = self.weights[c];
-                if w > 0.0 {
-                    let k1 = self.stage1.step(c, x);
-                    let k2 = self.stage2.step(c, k1);
-                    frame_energy += w * k2 * k2;
-                }
-            }
-            self.push_frame_energy(frame_energy);
-        }
-    }
-
-    /// Feeds interleaved normalized `f64` (`±1.0` = full scale) frames into the meter.
-    pub fn add_f64_frames(&mut self, samples: &[f64]) {
-        let ch = self.channels;
-        for frame in samples.chunks_exact(ch) {
-            let mut frame_energy = 0.0;
-            for (c, &raw) in frame.iter().enumerate() {
-                let x = if raw.is_finite() { raw } else { 0.0 };
                 let abs = x.abs();
                 if abs > self.peak {
                     self.peak = abs;
@@ -257,15 +224,12 @@ impl LoudnessMeter {
     fn commit_step(&mut self, step_mean: f64) {
         self.momentary_ring[self.momentary_pos] = step_mean;
         self.momentary_pos = (self.momentary_pos + 1) % 4;
-        self.short_ring[self.short_pos] = step_mean;
-        self.short_pos = (self.short_pos + 1) % 30;
         self.steps_completed += 1;
 
         if self.steps_completed >= 4 {
             let z_m = 0.25 * self.momentary_ring.iter().sum::<f64>();
             if z_m > 0.0 {
                 let l_m = -0.691 + 10.0 * z_m.log10();
-                self.last_momentary_lufs = Some(l_m as f32);
                 if l_m > ABSOLUTE_GATE_LUFS {
                     self.abs_gated_count += 1;
                     self.abs_gated_energy += z_m;
@@ -275,29 +239,8 @@ impl LoudnessMeter {
                     bin.0 += 1;
                     bin.1 += z_m;
                 }
-            } else {
-                self.last_momentary_lufs = Some(f32::NEG_INFINITY);
             }
         }
-
-        if self.steps_completed >= 30 {
-            let z_s = self.short_ring.iter().sum::<f64>() / 30.0;
-            self.last_short_term_lufs = if z_s > 0.0 {
-                Some((-0.691 + 10.0 * z_s.log10()) as f32)
-            } else {
-                Some(f32::NEG_INFINITY)
-            };
-        }
-    }
-
-    /// Latest 400 ms momentary loudness in LUFS, if at least 400 ms has elapsed.
-    pub fn momentary_lufs(&self) -> Option<f32> {
-        self.last_momentary_lufs.filter(|v| v.is_finite())
-    }
-
-    /// Latest 3.0 s short-term loudness in LUFS, if at least 3.0 s has elapsed.
-    pub fn short_term_lufs(&self) -> Option<f32> {
-        self.last_short_term_lufs.filter(|v| v.is_finite())
     }
 
     /// EBU R128 integrated loudness in LUFS after absolute (-70 LUFS) and relative (-10 LU) gating.
@@ -406,12 +349,6 @@ impl GainNormalizer {
         if snap {
             self.current_gain = linear;
         }
-    }
-
-    /// Whether loudness normalisation is currently enabled.
-    #[inline]
-    pub fn is_enabled(&self) -> bool {
-        self.enabled
     }
 
     /// True when disabled and the gain smoother has settled back to unity (`1.0`).

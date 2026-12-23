@@ -53,14 +53,6 @@ pub enum EnvProxyOutcome<P> {
 }
 
 impl<P> EnvProxyOutcome<P> {
-    /// Returns the parsed proxy if resolution succeeded.
-    pub fn into_proxy(self) -> Option<P> {
-        match self {
-            Self::Proxy(resolved) => Some(resolved.proxy),
-            Self::None | Self::Invalid { .. } => None,
-        }
-    }
-
     /// Returns a reference to the resolved proxy details if resolution succeeded.
     pub fn as_resolved(&self) -> Option<&ResolvedProxy<P>> {
         match self {

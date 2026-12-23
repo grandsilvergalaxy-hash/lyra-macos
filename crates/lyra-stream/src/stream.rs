@@ -214,34 +214,6 @@ impl Track {
         .map(|(track, _, _)| track)
     }
 
-    /// Like [`Self::resolve_with_device_hls`], falling back to [`Want::Aac`] in one pass
-    /// without re-fetching the catalog or master playlist. Returns `(track, actual_want)`.
-    pub fn resolve_with_fallback(
-        agent: &ureq::Agent,
-        developer_token: &str,
-        media_user_token: &str,
-        storefront: &str,
-        id: &str,
-        want: Want,
-        device_hls: impl FnOnce(&str) -> Option<String>,
-    ) -> Result<(Track, Want)> {
-        let wants = [want, Want::Aac];
-        let wants = if want == Want::Aac {
-            &wants[..1]
-        } else {
-            &wants[..]
-        };
-        Self::resolve_with_fallbacks(
-            agent,
-            developer_token,
-            media_user_token,
-            storefront,
-            id,
-            wants,
-            device_hls,
-        )
-    }
-
     /// Like [`Self::resolve_with_device_hls`], trying `wants` in preference order in one pass
     /// without re-fetching the catalog or master playlist. Returns `(track, actual_want)`.
     pub fn resolve_with_fallbacks(
@@ -271,55 +243,7 @@ impl Track {
         .map(|(track, _, actual)| (track, actual))
     }
 
-    pub fn resolve_with_playlists(
-        agent: &ureq::Agent,
-        developer_token: &str,
-        media_user_token: &str,
-        storefront: &str,
-        id: &str,
-        want: Want,
-        device_hls: impl FnOnce(&str) -> Option<String>,
-    ) -> Result<(Track, hls::Master)> {
-        Self::resolve_catalog(
-            agent,
-            developer_token,
-            media_user_token,
-            storefront,
-            id,
-            &[want],
-            device_hls,
-        )
-        .map(|(track, master, _)| (track, master))
-    }
-
-    /// Like [`Self::resolve_with_playlists`], falling back to [`Want::Aac`] in one pass.
-    pub fn resolve_with_playlists_fallback(
-        agent: &ureq::Agent,
-        developer_token: &str,
-        media_user_token: &str,
-        storefront: &str,
-        id: &str,
-        want: Want,
-        device_hls: impl FnOnce(&str) -> Option<String>,
-    ) -> Result<(Track, hls::Master, Want)> {
-        let wants = [want, Want::Aac];
-        let wants = if want == Want::Aac {
-            &wants[..1]
-        } else {
-            &wants[..]
-        };
-        Self::resolve_with_playlists_fallbacks(
-            agent,
-            developer_token,
-            media_user_token,
-            storefront,
-            id,
-            wants,
-            device_hls,
-        )
-    }
-
-    /// Like [`Self::resolve_with_playlists`], trying `wants` in preference order in one pass.
+    /// Like [`Self::resolve_with_fallbacks`], also returning the master playlist.
     pub fn resolve_with_playlists_fallbacks(
         agent: &ureq::Agent,
         developer_token: &str,
@@ -1066,9 +990,6 @@ impl Cut {
         units.saturating_mul(u64::from(self.sample_rate)) / u64::from(self.timescale.max(1))
     }
 }
-
-/// The phase-2 name, kept for callers that only stream ALAC.
-pub type AlacStream<D> = AudioStream<D>;
 
 impl<D: SampleDecryptor> AudioStream<D> {
     /// Start at `start_secs`. A seek downloads the init section and then the

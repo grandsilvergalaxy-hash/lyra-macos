@@ -616,26 +616,6 @@ impl FairPlay {
         })
     }
 
-    /// Starts FairPlay in offline-preserving mode: keeps `mpl_db/kvs.sqlitedb` intact and
-    /// skips network lease/token calls at startup so cached key leases can decrypt offline.
-    pub fn start_offline(paths: &Paths) -> Result<Arc<FairPlay>, Error> {
-        start_session(
-            paths,
-            None,
-            true,
-            StartOptions {
-                offline_mode: true,
-                preserve_key_store: true,
-            },
-        )
-        .map_err(|e| match e {
-            Error::Native(why) if why == SIGN_IN_CANCELLED => Error::NotSignedIn(
-                "Apple asked to sign in again; sign in to Apple Music in Lyra's Settings".into(),
-            ),
-            e => e,
-        })
-    }
-
     /// Updates Offline Mode on the running session (lock-free).
     pub fn set_offline_mode(&self, offline: bool) {
         self.offline_mode.store(offline, Ordering::Release);
