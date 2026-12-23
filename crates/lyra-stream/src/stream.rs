@@ -597,6 +597,11 @@ impl Canceller {
     pub fn is_complete(&self) -> bool {
         matches!(guard(&self.0.0).end, Some(Ok(())))
     }
+
+    /// Whether the download gave up.
+    pub fn is_failed(&self) -> bool {
+        matches!(guard(&self.0.0).end, Some(Err(_)))
+    }
 }
 
 fn guard(m: &Mutex<Shared>) -> MutexGuard<'_, Shared> {

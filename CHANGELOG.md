@@ -15,6 +15,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A song whose stream dies continues where it stopped, for example after a very long pause. Play also resumes there instead of starting over.
 - Jumping within a song while your internet is down no longer leaves Lyra on Loading for good. After a very long pause, it no longer fails with "not signed in".
 - Songs play again as soon as your internet is back after a longer outage or sleep. Apple's copy protection could refuse them for up to 30 seconds.
+- The next song plays even if your internet dropped while Lyra was loading its beginning.
+- AutoMix no longer cuts off a long, quiet ending.
 - Stop also cancels an album, a station or songs requested from a terminal that are still loading.
 - After you unplug the audio device you chose, the next song plays on the default device.
 - A radio station continues when its next songs arrive after the last one ended.

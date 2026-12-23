@@ -70,8 +70,8 @@ impl Head {
     }
 }
 
-/// Takes the head for the same entry and quality setting. A mismatched head, or one whose
-/// address expired, is dropped, stopping its download.
+/// Takes the head for the same entry and quality setting. A head that does not match, that failed
+/// or whose address expired is dropped, stopping its download.
 pub(crate) fn take_head(
     prefetched: &Mutex<Prefetched>,
     id: &str,
@@ -80,7 +80,8 @@ pub(crate) fn take_head(
     lock(prefetched)
         .head
         .take()
-        .filter(|h| h.id == id && h.desired == desired && !h.track.is_expired())
+        .filter(|h| h.id == id && h.desired == desired)
+        .filter(|h| !h.track.is_expired() && !h.download.canceller().is_failed())
 }
 
 pub(crate) struct Prebuffer {

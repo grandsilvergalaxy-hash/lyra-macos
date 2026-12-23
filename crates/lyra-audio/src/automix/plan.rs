@@ -89,6 +89,10 @@ pub fn decide(a: &SongAnalysis, b: &SongAnalysis, earliest: f64, apart: bool) ->
 
 fn blend(a: &SongAnalysis, b: &SongAnalysis, earliest: f64) -> Option<MixPlan> {
     let end = faded_at(a)?;
+    // A long quiet ending is part of the song.
+    if silent_at(a).is_some_and(|silent| silent - end > MAX_CUT_SECS) {
+        return None;
+    }
     let opening = b.bars.iter().position(|&bar| bar >= starts_at(b) - 0.05)?;
     let keys_fit = match (a.key_end, b.key_start) {
         (Some(x), Some(y)) => x.fits(y),
@@ -412,6 +416,16 @@ mod tests {
         // The bass can change hands in the middle, on a bar line of both songs.
         let middle = plan.grid[16];
         assert!(on(&a.bars, middle.from) && on(&b.bars, middle.to));
+    }
+
+    #[test]
+    fn a_long_quiet_ending_is_played() {
+        let (mut a, b) = (song(120.0, 200.0, 0.0), song(126.0, 200.0, 0.0));
+        let quiet = a.loudness.len() - (30.0 / LOUDNESS_STEP) as usize;
+        a.loudness[quiet..].fill(-24.0);
+        let plan = mix(&a, &b, 100.0);
+        assert!(!plan.beats);
+        assert!(plan.last().from > 195.0, "cut at {}", plan.last().from);
     }
 
     #[test]

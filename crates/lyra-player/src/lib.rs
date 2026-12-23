@@ -3410,24 +3410,44 @@ mod tests {
     }
 
     #[test]
-    fn an_opening_whose_address_expired_is_not_used() {
-        let mut track = file_track();
-        track.media.as_mut().unwrap().file_url += "?exp=1000";
-        let media = track.media.as_ref().unwrap();
-        let download = Download::start_media(lyra_stream::agent(), media, 0, 64 * 1024).unwrap();
-        let prefetched = Mutex::new(Prefetched {
-            head: Some(prebuffer::Head {
+    fn an_opening_that_expired_or_failed_is_not_used() {
+        let head = |track: StreamTrack| {
+            let media = track.media.as_ref().unwrap();
+            let agent = lyra_stream::agent();
+            prebuffer::Head {
                 id: "1".into(),
                 desired: HIGH_PREF,
                 want: Want::Aac,
                 renditions: Renditions::new(HIGH_PREF, Want::Aac, track.clone()),
+                download: Download::start_media(agent, media, 0, 64 * 1024).unwrap(),
                 track,
-                download,
                 warmup: None,
-            }),
-            ..Default::default()
-        });
-        assert!(prebuffer::take_head(&prefetched, "1", HIGH_PREF).is_none());
+            }
+        };
+        let take = |head| {
+            let prefetched = Mutex::new(Prefetched {
+                head: Some(head),
+                ..Default::default()
+            });
+            prebuffer::take_head(&prefetched, "1", HIGH_PREF)
+        };
+        assert!(take(head(file_track())).is_some());
+
+        let mut expired = file_track();
+        expired.media.as_mut().unwrap().file_url += "?exp=1000";
+        assert!(take(head(expired)).is_none());
+
+        // The network was gone while it was downloaded ahead.
+        let mut unreachable = file_track();
+        unreachable.media.as_mut().unwrap().file_url = "https://127.0.0.1:9/".into();
+        let failed = head(unreachable);
+        let download = failed.download.canceller();
+        let begun = Instant::now();
+        while !download.is_failed() {
+            assert!(begun.elapsed() < Duration::from_secs(20));
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(take(failed).is_none());
     }
 
     #[test]
