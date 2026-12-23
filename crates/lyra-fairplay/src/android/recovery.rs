@@ -5,7 +5,8 @@
 //!   the stream back from another device on its own.
 //! - A playback error schedules a refresh on the recovery thread: a new lease, every key
 //!   context reset, the prefetch key reopened. Until it succeeds, key and playlist requests
-//!   are refused; failures retry with backoff (1, 2, 5, 10, then every 30 s).
+//!   are refused; failures retry with backoff (1, 2, 5, 10, then every 30 s). A refused
+//!   request cuts the wait short, so playback works again soon after the network does.
 //!
 //! Apple's callbacks must return at once, so they only queue work here.
 
@@ -34,6 +35,9 @@ static STARTED: AtomicBool = AtomicBool::new(false);
 /// Refreshes asked for and not yet started.
 static PENDING: Mutex<u32> = Mutex::new(0);
 static WAKE: Condvar = Condvar::new();
+/// A request was refused since the last refresh.
+static WANTED: Mutex<bool> = Mutex::new(false);
+static WANT: Condvar = Condvar::new();
 
 /// Starts the recovery thread, once. Without it a playback error would block every key
 /// request for good, so a failure to start is a failure to start FairPlay.
@@ -57,9 +61,24 @@ pub fn reset() {
     STATE.store(RUNNING, Ordering::SeqCst);
 }
 
-/// Key and playlist requests are refused while this is true.
-pub fn active() -> bool {
-    STATE.load(Ordering::SeqCst) != RUNNING
+/// Whether a key or playlist request has to be refused. Asks for a refresh without delay if so.
+pub fn refuses() -> bool {
+    let refused = STATE.load(Ordering::SeqCst) != RUNNING;
+    if refused {
+        *lock(&WANTED) = true;
+        WANT.notify_one();
+    }
+    refused
+}
+
+/// Waits for `delay`, or for a refused request, but always long enough not to hurry Apple.
+fn pause(delay: Duration) {
+    let least = delay.min(BACKOFF[0]);
+    thread::sleep(least);
+    let (mut wanted, _) = WANT
+        .wait_timeout_while(lock(&WANTED), delay - least, |wanted| !*wanted)
+        .unwrap_or_else(|e| e.into_inner());
+    *wanted = false;
 }
 
 /// True once after the lease ended: the caller renews it.
@@ -107,10 +126,11 @@ fn worker() {
         STATE.store(SCHEDULED, Ordering::SeqCst);
         let delay = BACKOFF[failures.min(BACKOFF.len() - 1)];
         log::info!("FairPlay recovery attempt {} in {delay:?}", failures + 1);
-        thread::sleep(delay);
+        pause(delay);
 
         STATE.store(REFRESHING, Ordering::SeqCst);
-        let ok = super::client().is_some_and(|c| c.refresh());
+        // Offline, a refresh can only fail, and it would reset the keys of the song that plays.
+        let ok = super::client().is_some_and(|c| !c.is_offline() && c.refresh());
         if ok {
             failures = 0;
             STATE.store(RUNNING, Ordering::SeqCst);
@@ -122,5 +142,22 @@ fn worker() {
             // No further event may come (a transient network failure): retry on our own.
             *lock(&PENDING) += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn a_refused_request_cuts_the_wait_short() {
+        STATE.store(FAILED, Ordering::SeqCst);
+        let began = Instant::now();
+        assert!(refuses());
+        pause(Duration::from_secs(30));
+        assert!(began.elapsed() < Duration::from_secs(5));
+        STATE.store(RUNNING, Ordering::SeqCst);
+        assert!(!refuses());
     }
 }

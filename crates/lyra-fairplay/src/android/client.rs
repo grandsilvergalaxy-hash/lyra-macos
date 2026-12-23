@@ -405,6 +405,10 @@ impl Client {
         Ok(lease)
     }
 
+    pub fn is_offline(&self) -> bool {
+        self.offline_mode.load(Ordering::Acquire)
+    }
+
     /// Toggles offline mode on the live client. Lock-free: leaving offline mode after an
     /// offline start marks the lease for renewal on the next online FFI request.
     pub fn set_offline_mode(&self, offline: bool) {
@@ -907,7 +911,7 @@ impl Client {
 
     /// False while lease recovery runs. After the lease ended, renews it first.
     fn ready(&self, what: &str) -> bool {
-        if recovery::active() {
+        if recovery::refuses() {
             log::warn!("FairPlay {what} refused: lease recovery in progress");
             return false;
         }
