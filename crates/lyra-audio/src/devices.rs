@@ -19,28 +19,132 @@ use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     rc::Rc,
-    sync::Mutex,
+    sync::{
+        Condvar, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 const TIMEOUT: Duration = Duration::from_secs(3);
+const WATCHER_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
 static DEVICE_CACHE: Mutex<Option<(Instant, Vec<OutputDevice>)>> = Mutex::new(None);
+static CACHE_EPOCH: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn invalidate_cache() {
-    *lock(&DEVICE_CACHE) = None;
+struct FetchState {
+    in_flight: bool,
+    generation: u64,
+    last_error: Option<String>,
 }
 
-/// Returns the most recent [`output_devices`] snapshot when younger than `max_age`,
-/// otherwise queries PipeWire freshly and refreshes the snapshot.
-pub fn output_devices_cached(max_age: Duration) -> Result<Vec<OutputDevice>> {
+static FETCH_STATE: Mutex<FetchState> = Mutex::new(FetchState {
+    in_flight: false,
+    generation: 0,
+    last_error: None,
+});
+static FETCH_CONDVAR: Condvar = Condvar::new();
+
+pub(crate) fn invalidate_cache() {
+    let mut guard = lock(&DEVICE_CACHE);
+    *guard = None;
+    CACHE_EPOCH.fetch_add(1, Ordering::AcqRel);
+}
+
+fn publish_cache(devices: Vec<OutputDevice>) -> u64 {
+    let mut guard = lock(&DEVICE_CACHE);
+    let epoch = CACHE_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+    *guard = Some((Instant::now(), devices));
+    epoch
+}
+
+fn refresh_cache_if_epoch(expected_epoch: u64) -> bool {
+    let mut guard = lock(&DEVICE_CACHE);
+    if CACHE_EPOCH.load(Ordering::Acquire) != expected_epoch {
+        return false;
+    }
+    if let Some((at, _)) = guard.as_mut() {
+        *at = Instant::now();
+        true
+    } else {
+        false
+    }
+}
+
+fn cached_or_fetch(
+    max_age: Duration,
+    fetch: impl FnOnce() -> Result<Vec<OutputDevice>>,
+) -> Result<Vec<OutputDevice>> {
     if !max_age.is_zero()
         && let Some((at, devices)) = lock(&DEVICE_CACHE).as_ref()
         && at.elapsed() <= max_age
     {
         return Ok(devices.clone());
     }
-    output_devices()
+
+    let mut fetch = Some(fetch);
+    loop {
+        let mut state = lock(&FETCH_STATE);
+        if !max_age.is_zero()
+            && let Some((at, devices)) = lock(&DEVICE_CACHE).as_ref()
+            && at.elapsed() <= max_age
+        {
+            return Ok(devices.clone());
+        }
+        if state.in_flight {
+            let target_gen = state.generation;
+            while state.in_flight && state.generation == target_gen {
+                state = FETCH_CONDVAR.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            if let Some(err) = state.last_error.clone() {
+                return Err(Error::Output(err));
+            }
+            if let Some((at, devices)) = lock(&DEVICE_CACHE).as_ref()
+                && (max_age.is_zero() || at.elapsed() <= max_age)
+            {
+                return Ok(devices.clone());
+            }
+            continue;
+        }
+
+        state.in_flight = true;
+        state.last_error = None;
+        drop(state);
+
+        struct FetchGuard {
+            finished: bool,
+        }
+        impl Drop for FetchGuard {
+            fn drop(&mut self) {
+                if !self.finished {
+                    let mut state = lock(&FETCH_STATE);
+                    state.in_flight = false;
+                    state.generation = state.generation.wrapping_add(1);
+                    state.last_error = Some("PipeWire device discovery panicked".into());
+                    FETCH_CONDVAR.notify_all();
+                }
+            }
+        }
+
+        let mut guard = FetchGuard { finished: false };
+        let result = fetch.take().expect("leader invokes fetch once")();
+        {
+            let mut state = lock(&FETCH_STATE);
+            state.in_flight = false;
+            state.generation = state.generation.wrapping_add(1);
+            state.last_error = result.as_ref().err().map(ToString::to_string);
+            guard.finished = true;
+            FETCH_CONDVAR.notify_all();
+        }
+        return result;
+    }
+}
+
+/// Returns the most recent [`output_devices`] snapshot when younger than `max_age`,
+/// otherwise queries PipeWire freshly and refreshes the snapshot. Concurrent cold misses
+/// coalesce onto a single PipeWire round trip instead of opening redundant connections.
+pub fn output_devices_cached(max_age: Duration) -> Result<Vec<OutputDevice>> {
+    cached_or_fetch(max_age, output_devices)
 }
 
 /// What a sink plays through, for its icon.
@@ -117,6 +221,10 @@ pub(super) struct Found {
     default_sink: RefCell<Option<String>>,
     configured_sink: RefCell<Option<String>>,
     synced: Cell<Option<i32>>,
+    dirty: Cell<bool>,
+    publish_ready: Cell<bool>,
+    published_epoch: Cell<u64>,
+    last_published: Cell<Option<Instant>>,
 }
 
 /// Lists PipeWire `Audio/Sink` nodes, sorted by name. Connects to the PipeWire daemon of the
@@ -163,27 +271,12 @@ pub fn output_devices() -> Result<Vec<OutputDevice>> {
         }
     }
 
-    let default = found
-        .default_sink
-        .borrow()
-        .clone()
-        .or_else(|| found.configured_sink.borrow().clone());
-    let devices = {
-        let cards = found.cards.borrow();
-        let sinks = found.sinks.borrow();
-        let unplugged = found.ports.borrow().unplugged();
-        describe(
-            sinks.iter().map(|(_, s)| s),
-            &cards,
-            &unplugged,
-            default.as_deref(),
-        )
-    };
+    let devices = found.snapshot();
     // Drop proxies before the core they were created on.
     found.nodes.borrow_mut().clear();
     found.devices.borrow_mut().clear();
     found.metadata.borrow_mut().clear();
-    *lock(&DEVICE_CACHE) = Some((Instant::now(), devices.clone()));
+    publish_cache(devices.clone());
     Ok(devices)
 }
 
@@ -199,7 +292,67 @@ impl Found {
         self.playing.set(Some(id));
     }
 
+    #[inline]
+    fn mark_dirty(&self) {
+        self.dirty.set(true);
+    }
+
+    pub(super) fn snapshot(&self) -> Vec<OutputDevice> {
+        let default = self
+            .default_sink
+            .borrow()
+            .clone()
+            .or_else(|| self.configured_sink.borrow().clone());
+        let cards = self.cards.borrow();
+        let sinks = self.sinks.borrow();
+        let unplugged = self.ports.borrow().unplugged();
+        describe(
+            sinks.iter().map(|(_, s)| s),
+            &cards,
+            &unplugged,
+            default.as_deref(),
+        )
+    }
+
+    fn publish_now(&self) {
+        let epoch = publish_cache(self.snapshot());
+        self.published_epoch.set(epoch);
+        self.last_published.set(Some(Instant::now()));
+        self.dirty.set(false);
+    }
+
+    /// Marks initial PipeWire discovery complete and publishes the live watcher's first full
+    /// snapshot into `DEVICE_CACHE`.
+    pub(super) fn enable_cache_publishing(&self) {
+        self.publish_ready.set(true);
+        self.publish_now();
+    }
+
+    /// Publishes a fresh snapshot whenever globals, routes, or defaults changed, or refreshes the
+    /// snapshot's timestamp while the live watcher remains synced with PipeWire.
+    pub(super) fn sync_cache(&self) {
+        if !self.publish_ready.get() {
+            return;
+        }
+        if self.dirty.get() {
+            self.publish_now();
+            return;
+        }
+        if self
+            .last_published
+            .get()
+            .is_none_or(|at| at.elapsed() >= WATCHER_REFRESH_INTERVAL)
+        {
+            if refresh_cache_if_epoch(self.published_epoch.get()) {
+                self.last_published.set(Some(Instant::now()));
+            } else {
+                self.publish_now();
+            }
+        }
+    }
+
     fn lost(&self, sink: &SinkProps, port: Option<&str>) {
+        self.publish_ready.set(false);
         if let Some(report) = &self.on_loss {
             let cards = self.cards.borrow();
             let card = sink.device_id.and_then(|id| cards.get(&id));
@@ -218,7 +371,9 @@ impl Found {
             .iter()
             .find(|(id, s)| Some(*id) == playing && s.device_id == Some(card));
         let device = sink.and_then(|(_, s)| s.profile_device);
-        if let Some(lost) = ports.update(card, kind, port, device)
+        let lost = ports.update(card, kind, port, device);
+        self.mark_dirty();
+        if let Some(lost) = lost
             && let Some((_, sink)) = sink
         {
             self.lost(sink, lost.label.as_deref().filter(|_| lost.headphones));
@@ -239,22 +394,33 @@ impl Found {
     }
 
     pub(super) fn remove(&self, id: u32) {
+        let mut changed = false;
         if self.playing.get() == Some(id)
             && let Some((_, sink)) = self.sinks.borrow().iter().find(|(i, _)| *i == id)
         {
             self.lost(sink, None);
         }
-        self.sinks.borrow_mut().retain(|(i, _)| *i != id);
-        self.nodes.borrow_mut().remove(&id);
-        self.cards.borrow_mut().remove(&id);
+        {
+            let mut sinks = self.sinks.borrow_mut();
+            let before = sinks.len();
+            sinks.retain(|(i, _)| *i != id);
+            changed |= sinks.len() != before;
+        }
+        changed |= self.nodes.borrow_mut().remove(&id).is_some();
+        changed |= self.cards.borrow_mut().remove(&id).is_some();
         if self.devices.borrow_mut().remove(&id).is_some() {
             let mut ports = self.ports.borrow_mut();
             ports.all.retain(|(card, _), _| *card != id);
             ports.active.retain(|(card, _), _| *card != id);
+            changed = true;
         }
         if self.metadata.borrow_mut().remove(&id).is_some() {
             self.default_sink.take();
             self.configured_sink.take();
+            changed = true;
+        }
+        if changed {
+            self.mark_dirty();
         }
     }
 }
@@ -294,6 +460,7 @@ pub(super) fn on_global(
             };
             fill_sink(&mut sink, props);
             found.sinks.borrow_mut().push((global.id, sink));
+            found.mark_dirty();
             let Some(node) = bind_global::<Node>(global, registry) else {
                 return;
             };
@@ -308,6 +475,7 @@ pub(super) fn on_global(
                         state.sinks.borrow_mut().iter_mut().find(|(i, _)| *i == id)
                     {
                         fill_sink(sink, props);
+                        state.mark_dirty();
                     }
                 })
                 .register();
@@ -323,6 +491,7 @@ pub(super) fn on_global(
                     form_factor: prop(props, "device.form-factor"),
                 },
             );
+            found.mark_dirty();
             let Some(device) = bind_global::<Device>(global, registry) else {
                 return;
             };
@@ -361,12 +530,15 @@ pub(super) fn on_global(
                             None => {
                                 state.default_sink.take();
                                 state.configured_sink.take();
+                                state.mark_dirty();
                             }
                             Some("default.audio.sink") => {
                                 *state.default_sink.borrow_mut() = value.and_then(metadata_name);
+                                state.mark_dirty();
                             }
                             Some("default.configured.audio.sink") => {
                                 *state.configured_sink.borrow_mut() = value.and_then(metadata_name);
+                                state.mark_dirty();
                             }
                             _ => {}
                         }
@@ -953,8 +1125,11 @@ mod tests {
         assert_eq!(names, ["Card A Speaker", "Card B Speaker"]);
     }
 
+    static CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn device_cache_serves_fresh_snapshots_until_invalidated() {
+        let _guard = lock(&CACHE_TEST_LOCK);
         let sample = vec![OutputDevice {
             node_name: "sink.test".into(),
             description: "Test Sink".into(),
@@ -964,12 +1139,89 @@ mod tests {
             channels: 2,
             surround_rear_51: true,
         }];
-        *lock(&DEVICE_CACHE) = Some((Instant::now(), sample.clone()));
+        publish_cache(sample.clone());
         assert_eq!(
             output_devices_cached(Duration::from_secs(60)).unwrap(),
             sample
         );
         invalidate_cache();
         assert!(lock(&DEVICE_CACHE).is_none());
+    }
+
+    #[test]
+    fn watcher_publishes_live_snapshots_on_changes() {
+        let _guard = lock(&CACHE_TEST_LOCK);
+        invalidate_cache();
+
+        let found = Found::watching(|_| {});
+        let a = laptop("Speaker", "Speaker", 3);
+        let b = laptop("Headphones", "Headphones", 6);
+        let a_name = a.node_name.clone();
+        found.sinks.borrow_mut().extend([(10, a), (11, b)]);
+        found.default_sink.replace(Some(a_name));
+
+        // Before initial sync finishes, sync_cache does not publish partial state.
+        found.mark_dirty();
+        found.sync_cache();
+        assert!(lock(&DEVICE_CACHE).is_none());
+
+        // Enabling publishing immediately populates DEVICE_CACHE with all sinks.
+        found.enable_cache_publishing();
+        let snap1 = output_devices_cached(Duration::from_secs(60)).unwrap();
+        assert_eq!(snap1.len(), 2);
+
+        // Removing a sink marks dirty and updates DEVICE_CACHE on sync_cache.
+        found.remove(11);
+        found.sync_cache();
+        let snap2 = output_devices_cached(Duration::from_secs(60)).unwrap();
+        assert_eq!(snap2.len(), 1);
+        assert_eq!(snap2[0].description, "Built-in Speaker");
+
+        invalidate_cache();
+    }
+
+    #[test]
+    fn concurrent_cold_cache_misses_coalesce_to_one_fetch() {
+        use std::sync::{Arc, Barrier, atomic::AtomicUsize};
+
+        let _guard = lock(&CACHE_TEST_LOCK);
+        invalidate_cache();
+
+        let sample = vec![OutputDevice {
+            node_name: "sink.coalesced".into(),
+            description: "Coalesced Sink".into(),
+            is_default: true,
+            kind: DeviceKind::Usb,
+            available: true,
+            channels: 2,
+            surround_rear_51: true,
+        }];
+        let calls = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(4));
+
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let calls = calls.clone();
+                let barrier = barrier.clone();
+                let sample = sample.clone();
+                handles.push(scope.spawn(move || {
+                    barrier.wait();
+                    cached_or_fetch(Duration::from_secs(30), || {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(30));
+                        publish_cache(sample.clone());
+                        Ok(sample)
+                    })
+                    .unwrap()
+                }));
+            }
+            for h in handles {
+                assert_eq!(h.join().unwrap(), sample);
+            }
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        invalidate_cache();
     }
 }

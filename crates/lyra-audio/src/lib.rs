@@ -344,7 +344,8 @@ struct Controls {
     notify: Box<dyn Fn() + Send + Sync>,
     stopped: AtomicBool,
     waiting: AtomicBool,
-    submitted: AtomicU64,
+    /// Written by the realtime callback as it plays.
+    submitted: Arc<AtomicU64>,
     /// f32 bits of the volume slider.
     volume: AtomicU32,
     equalizer: Mutex<Option<Equalizer>>,
@@ -405,7 +406,7 @@ impl Controls {
             notify: Box::new(|| {}),
             stopped: AtomicBool::new(false),
             waiting: AtomicBool::new(false),
-            submitted: AtomicU64::new(0),
+            submitted: Arc::new(AtomicU64::new(0)),
             volume: AtomicU32::new(volume::slider(output.volume).unwrap_or(1.0).to_bits()),
             equalizer: Mutex::new(output.equalizer),
             equalizer_version: AtomicU64::new(0),
@@ -619,6 +620,11 @@ impl Controls {
         if !self.stopped.load(Ordering::Acquire) {
             (self.notify)();
         }
+    }
+
+    /// Whether a song change is queued up ahead of what is playing.
+    pub(crate) fn has_pending_boundary(&self) -> bool {
+        self.next_boundary_frame.load(Ordering::Acquire) != u64::MAX
     }
 
     /// Advances any crossed boundaries up to `submitted` and returns the monotonic transition count.

@@ -1004,7 +1004,9 @@ fn push(
 
 /// Lock-free state shared between PipeWire's RT process thread and the control loop.
 struct RenderState {
-    frames: AtomicU64,
+    /// Frames played, shared with `Controls::submitted` so the position is always current.
+    frames: Arc<AtomicU64>,
+    last_reported: AtomicU64,
     ended: AtomicBool,
     drained: AtomicBool,
     error: AtomicU8,
@@ -1017,9 +1019,10 @@ struct RenderState {
 }
 
 impl RenderState {
-    fn new(sync: Arc<FeedSync>) -> Self {
+    fn new(sync: Arc<FeedSync>, frames: Arc<AtomicU64>) -> Self {
         Self {
-            frames: AtomicU64::new(0),
+            last_reported: AtomicU64::new(frames.load(Ordering::Acquire)),
+            frames,
             ended: AtomicBool::new(false),
             drained: AtomicBool::new(false),
             error: AtomicU8::new(ERR_NONE),
@@ -1049,7 +1052,7 @@ impl RenderState {
             *underruns_seen = underruns;
         }
         let frames = self.frames.load(Ordering::Acquire);
-        let submitted = controls.submitted.swap(frames, Ordering::Release) != frames;
+        let submitted = self.last_reported.swap(frames, Ordering::Relaxed) != frames;
         if controls.advance_boundaries(frames) && !controls.stopped.load(Ordering::Acquire) {
             (controls.notify)();
         }
@@ -1353,11 +1356,7 @@ fn render_stream(
     eq.set(controls.equalizer().as_ref());
     let (mut eq_tx, eq_rx) = RingBuffer::<Option<Equalizer>>::new(16);
 
-    let shared = Arc::new(RenderState::new(sync));
-    shared.frames.store(
-        controls.submitted.load(Ordering::Acquire),
-        Ordering::Relaxed,
-    );
+    let shared = Arc::new(RenderState::new(sync, controls.submitted.clone()));
 
     // Main-loop listener only: param_changed and drained run on this thread.
     let _ctrl_listener = stream
@@ -1572,6 +1571,9 @@ fn render_stream(
     // Set once the first volume has reached the node (a core round trip).
     let mut ready_seq = None;
     let mut ready = false;
+    // One more round trip after `ready` delivers every output's details, for the device list.
+    let mut devices_seq = None;
+    let mut devices_known = false;
     let mut last_progress = Instant::now();
     let mut active = false;
     let mut hold_since = Instant::now();
@@ -1610,6 +1612,11 @@ fn render_stream(
         if !ready && ready_seq.is_some() && synced.get() == ready_seq {
             ready = true;
             last_progress = Instant::now();
+            devices_seq = Some(ctrl_core.sync(0)?.seq());
+        }
+        if !devices_known && devices_seq.is_some() && synced.get() == devices_seq {
+            devices_known = true;
+            routes.borrow().devices.enable_cache_publishing();
         }
         let norm_ver = controls.loudness_version.load(Ordering::Acquire);
         if norm_ver != norm_seen && norm_tx.push(controls.effective_loudness()).is_ok() {
@@ -1650,9 +1657,15 @@ fn render_stream(
             }
         }
         // Control changes (stop/pause/resume/volume/EQ/prefill) wake the loop immediately via
-        // `wake_tx`, so an inactive paused loop needs only a slow fallback tick.
-        let poll = if active || !ready {
+        // `wake_tx`, so an inactive paused loop needs only a slow fallback tick. The position comes
+        // straight from the callback, so a playing one only has to be quick around song changes.
+        let changing = shared.sync.done.load(Ordering::Acquire)
+            || controls.has_pending_boundary()
+            || controls.overlap_end_frame.load(Ordering::Relaxed) > 0;
+        let poll = if !ready || (active && changing) {
             Duration::from_millis(20)
+        } else if active {
+            Duration::from_millis(100)
         } else {
             Duration::from_millis(250)
         };
@@ -1665,6 +1678,9 @@ fn render_stream(
             shared.report_progress(controls, &mut underruns_seen, rate);
             let reader = returned.take().expect("listener returned the reader");
             return Ok(Some((description.clone(), reader)));
+        }
+        if devices_known {
+            routes.borrow().devices.sync_cache();
         }
         if let Some(err) = error_message(shared.error.load(Ordering::Acquire)) {
             return Err(Error::Output(err.into()));
@@ -2440,7 +2456,7 @@ mod tests {
             channels: 2,
         };
         let controls = Controls::new(&Output::default(), fmt, Some("track-a".into()), None);
-        let render = RenderState::new(FeedSync::new(false));
+        let render = RenderState::new(FeedSync::new(false), controls.submitted.clone());
         let mut underruns = 0;
         assert!(!render.report_progress(&controls, &mut underruns, 48_000));
         for n in 1..=3 {
@@ -2487,7 +2503,7 @@ mod tests {
             rt_gain_scheduled: false,
         });
 
-        let render = RenderState::new(FeedSync::new(false));
+        let render = RenderState::new(FeedSync::new(false), controls.submitted.clone());
         let mut underruns = 0;
 
         // Half a second into Track A: still Track A.
