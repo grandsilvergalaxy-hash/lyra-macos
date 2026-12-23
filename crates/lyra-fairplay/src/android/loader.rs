@@ -192,10 +192,19 @@ unsafe extern "C" fn hook(symbol: *const c_char, _requester: *const c_char) -> *
 /// leaves a slow network time for two more tries.
 const UNACKNOWLEDGED: std::time::Duration = std::time::Duration::from_secs(4);
 
+/// What keeps a connection from waiting forever for an answer that got lost: after 2 quiet seconds
+/// the kernel asks the other end every second whether it is still there. Unanswered,
+/// [`UNACKNOWLEDGED`] ends the connection.
+const KEEPALIVE: [(c_int, c_int, libc::c_uint); 3] = [
+    (libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1),
+    (libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, 2),
+    (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 1),
+];
+
 /// `socket` for Apple's libraries. They keep connections open between requests, and send a key
 /// request on one that died (`lyra_core::net`) without noticing for up to 20 seconds, while every
-/// other key waits its turn. With this limit the kernel reports it, and their HTTP client opens a
-/// new connection.
+/// other key waits its turn. If only the answer gets lost, they wait for minutes. With these limits
+/// the kernel reports it, and their HTTP client opens a new connection.
 ///
 /// A failure leaves glibc's `errno` rather than Bionic's, which only changes what gets logged.
 /// `connect` can't be replaced this way: its callers read `errno` to tell "in progress" apart.
@@ -209,15 +218,18 @@ unsafe extern "C" fn socket(domain: c_int, kind: c_int, protocol: c_int) -> c_in
     let tcp = stream && matches!(protocol, 0 | libc::IPPROTO_TCP);
     if fd >= 0 && tcp && matches!(domain, libc::AF_INET | libc::AF_INET6) {
         let limit = UNACKNOWLEDGED.as_millis() as libc::c_uint;
-        // SAFETY: an open socket, and an option value that outlives the call.
-        unsafe {
-            libc::setsockopt(
-                fd,
-                libc::IPPROTO_TCP,
-                libc::TCP_USER_TIMEOUT,
-                (&raw const limit).cast(),
-                size_of::<libc::c_uint>() as libc::socklen_t,
-            );
+        let limit = (libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT, limit);
+        for (level, option, value) in KEEPALIVE.into_iter().chain([limit]) {
+            // SAFETY: an open socket, and an option value that outlives the call.
+            unsafe {
+                libc::setsockopt(
+                    fd,
+                    level,
+                    option,
+                    (&raw const value).cast(),
+                    size_of::<libc::c_uint>() as libc::socklen_t,
+                );
+            }
         }
     }
     fd
@@ -260,20 +272,17 @@ mod tests {
         // SAFETY: a new socket, closed below.
         let fd = unsafe { socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
         assert!(fd >= 0);
-        let (mut limit, mut len) = (0 as libc::c_uint, size_of::<libc::c_uint>() as u32);
-        // SAFETY: out slots that live through the call.
-        let rc = unsafe {
-            libc::getsockopt(
-                fd,
-                libc::IPPROTO_TCP,
-                libc::TCP_USER_TIMEOUT,
-                (&raw mut limit).cast(),
-                &raw mut len,
-            )
-        };
+        let limit = UNACKNOWLEDGED.as_millis() as libc::c_uint;
+        let limit = (libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT, limit);
+        for (level, option, value) in KEEPALIVE.into_iter().chain([limit]) {
+            let (mut set, mut len) = (0 as libc::c_uint, size_of::<libc::c_uint>() as u32);
+            // SAFETY: out slots that live through the call.
+            let rc =
+                unsafe { libc::getsockopt(fd, level, option, (&raw mut set).cast(), &raw mut len) };
+            assert_eq!((rc, set), (0, value));
+        }
         // SAFETY: the socket opened above.
         unsafe { libc::close(fd) };
-        assert_eq!((rc, u128::from(limit)), (0, UNACKNOWLEDGED.as_millis()));
     }
 
     #[test]
