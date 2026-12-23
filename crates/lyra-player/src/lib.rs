@@ -1492,7 +1492,9 @@ impl NativePlayback {
             }
         };
         drop(state);
-        let replay = renditions.track.is_library_file().then(|| self.resolver());
+        // The address may have expired since the song started.
+        let streamed = !renditions.track.is_downloaded() && !self.offline_mode();
+        let replay = streamed.then(|| self.resolver());
         self.open(&id, meta, renditions, at, stamp, replay)
             .map(|_| ())
     }
@@ -1670,7 +1672,7 @@ fn resolve_track_fallbacks(
         .map_err(stream_err)
 }
 
-/// Retry only a rejected cached URL, once, with a new catalog and playlist lookup.
+/// Replace an expired or rejected cached URL, once, with a new catalog and playlist lookup.
 /// Keep the same transport stamp throughout so a newer play or seek always wins.
 fn open_with_refresh<T>(
     id: &str,
@@ -1684,11 +1686,16 @@ fn open_with_refresh<T>(
     mut open: impl FnMut(Renditions) -> Option<lyra_stream::Result<T>>,
 ) -> Option<Result<T>> {
     let desired = renditions.desired;
-    let (resolver, error) = match (replay, open(renditions)?) {
-        (Some(resolver), Err(e)) if e.is_url_rejected() => (resolver, e),
-        (_, result) => return Some(result.map_err(stream_err)),
+    let expiry = renditions.track.url_expiry();
+    let resolver = match replay {
+        // Its opening may still be cached, so the stream would start and then die.
+        Some(resolver) if expiry.is_some_and(|at| at <= SystemTime::now()) => resolver,
+        replay => match (replay, open(renditions)?) {
+            (Some(resolver), Err(e)) if e.is_url_rejected() => resolver,
+            (_, result) => return Some(result.map_err(stream_err)),
+        },
     };
-    log::debug!("refreshing rejected cached track {id} ({error})");
+    log::debug!("refreshing the expired address of {id}");
     let key = (id.to_owned(), desired);
     match resolver.recent() {
         Ok(mut cache) => cache.remove(&key),
@@ -3169,6 +3176,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn an_expired_address_is_replaced_before_the_stream_opens() {
+        let mut old = resolved_track();
+        old.media.as_mut().unwrap().file_url = "https://cdn.test/a?exp=1000".into();
+        let mut opened = Vec::new();
+        open_with_refresh(
+            "a",
+            Renditions::new(HIRES_PREF, HIRES, old),
+            Some(playback().resolver()),
+            None,
+            || false,
+            |_: &Resolver, _: &str, _, _: &AtomicBool| {
+                let mut fresh = resolved_track();
+                fresh.media.as_mut().unwrap().file_url = "https://cdn.test/fresh".into();
+                Ok(fresh)
+            },
+            |r| {
+                opened.push(r.track.media.unwrap().file_url);
+                Some(Ok(()))
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(opened, ["https://cdn.test/fresh"]);
     }
 
     #[test]

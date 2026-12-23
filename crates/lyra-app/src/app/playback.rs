@@ -650,6 +650,7 @@ impl Lyra {
             self.status.state = PlayerState::Playing;
             playing = true;
         }
+        self.reopened_at = None;
         self.status.position = Duration::from_millis(ms as u64);
         self.progress.sync(ms, d, playing, self.clock);
         self.progress.pin_seek(ms);
@@ -1279,7 +1280,9 @@ impl Lyra {
         changed |= self.tick_play_sinks(&st);
         let ended = st.state == PlayerState::Ended;
         let failed = st.state == PlayerState::Error && self.status.state != PlayerState::Error;
-        if failed && self.reopen_failed(pos) {
+        // A paused song stays silent: Play opens it again.
+        let paused = self.status.state == PlayerState::Paused;
+        if failed && !paused && self.reopen_failed(pos) {
             return true;
         }
         if failed
@@ -1873,6 +1876,14 @@ mod tests {
         app.on_status(app.play_seq, Ok(polled(PlayerState::Error, 90_000)));
         assert_eq!(app.status.state, PlayerState::Playing, "it was given up on");
         assert_eq!(app.status.position, Duration::from_secs(90));
+        // A paused song must not start by itself.
+        app.toggle_play();
+        app.on_status(app.play_seq, Ok(polled(PlayerState::Error, 170_000)));
+        assert_eq!(app.status.state, PlayerState::Error);
+        app.toggle_play();
+        app.seek_ms(90_000.0);
+        app.on_status(app.play_seq, Ok(polled(PlayerState::Error, 90_000)));
+        assert_eq!(app.status.state, PlayerState::Playing, "after a seek back");
         // Failing again at the same place is not repeated forever.
         app.on_status(app.play_seq, Ok(polled(PlayerState::Error, 91_000)));
         assert_eq!(app.status.state, PlayerState::Error);
