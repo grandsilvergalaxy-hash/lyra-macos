@@ -55,7 +55,7 @@ impl std::fmt::Debug for ScrobbleConfig {
     }
 }
 
-/// Session details returned by [`Scrobbler::finish_auth_with_user`].
+/// Session details returned by [`Scrobbler::finish_auth`].
 ///
 /// `Debug` redacts the session key.
 #[derive(Clone, PartialEq, Eq)]
@@ -108,10 +108,6 @@ struct Runtime {
     session_invalid: bool,
     /// Set on permanent API key / signature errors (10, 13, 26) to halt infinite retries.
     permanent_error: Option<String>,
-    /// Cumulative scrobbles accepted by Last.fm in this session.
-    accepted_count: u64,
-    /// Cumulative scrobbles reported as ignored by Last.fm in this session.
-    ignored_count: u64,
     now_playing_key: Option<String>,
     now_playing_unix: u64,
 }
@@ -185,8 +181,6 @@ impl Scrobbler {
                     queue,
                     session_invalid: false,
                     permanent_error: None,
-                    accepted_count: 0,
-                    ignored_count: 0,
                     now_playing_key: None,
                     now_playing_unix: 0,
                 }),
@@ -206,19 +200,11 @@ impl Scrobbler {
     }
 
     /// `auth.getSession`. Stores the session key on this handle and returns it for the caller to
-    /// persist (Lyra settings, not the scrobble queue). Clears an invalid-session hold so a
+    /// persist (Lyra settings, not the scrobble queue), with the username if reported. Clears an invalid-session hold so a
     /// following [`Self::flush`] can submit the queue.
     ///
     /// The key is never logged.
-    pub fn finish_auth(&self, token: &str) -> Result<String, ScrobbleError> {
-        self.finish_auth_with_user(token).map(|session| session.key)
-    }
-
-    /// Like [`Self::finish_auth`], also returning the Last.fm username reported in the
-    /// `auth.getSession` response when present.
-    ///
-    /// The session key is never logged.
-    pub fn finish_auth_with_user(&self, token: &str) -> Result<AuthSession, ScrobbleError> {
+    pub fn finish_auth(&self, token: &str) -> Result<AuthSession, ScrobbleError> {
         if token.is_empty() {
             return Err(ScrobbleError::Other("missing auth token".into()));
         }
@@ -260,16 +246,6 @@ impl Scrobbler {
         lock(&self.inner.runtime).queue.scrobbles.len()
     }
 
-    /// Cumulative number of scrobbles accepted by Last.fm during this session.
-    pub fn accepted_count(&self) -> u64 {
-        lock(&self.inner.runtime).accepted_count
-    }
-
-    /// Cumulative number of scrobbles ignored by Last.fm during this session.
-    pub fn ignored_count(&self) -> u64 {
-        lock(&self.inner.runtime).ignored_count
-    }
-
     /// Clears the in-memory session key, invalid-session hold, and queued offline scrobbles
     /// (both in memory and on disk) so one user's queued plays are never submitted to a
     /// different user who signs in next.
@@ -280,8 +256,6 @@ impl Scrobbler {
         let mut runtime = lock(&self.inner.runtime);
         runtime.session_invalid = false;
         runtime.permanent_error = None;
-        runtime.accepted_count = 0;
-        runtime.ignored_count = 0;
         runtime.now_playing_key = None;
         runtime.now_playing_unix = 0;
         runtime.play = Default::default();
@@ -500,8 +474,6 @@ impl Scrobbler {
         runtime.queue.attempt = 0;
         runtime.queue.next_attempt_unix = 0;
         runtime.session_invalid = false;
-        runtime.accepted_count = runtime.accepted_count.saturating_add(report.accepted);
-        runtime.ignored_count = runtime.ignored_count.saturating_add(report.ignored);
         let more = !runtime.queue.scrobbles.is_empty();
         self.save_queue(&runtime.queue);
         more

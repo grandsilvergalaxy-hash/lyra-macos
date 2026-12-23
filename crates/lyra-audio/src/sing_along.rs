@@ -218,12 +218,6 @@ impl VocalReducer {
         !Self::supports_channels(channels) || (channels == 2 && self.mono_detected)
     }
 
-    /// True when the 2-channel mono / near-mono detector is currently latched.
-    #[inline]
-    pub fn is_mono_detected(&self) -> bool {
-        self.mono_detected
-    }
-
     /// True when the RT audio loop needs to invoke this processor for `channels` (either to
     /// actively filter/ramp audio or to keep the 2-channel mono detector live while enabled).
     #[inline]
@@ -427,7 +421,7 @@ mod tests {
         let (in_mid_db, in_side_db) = mid_side_rms_dbfs(&mix, 4_800);
         let mut vr = VocalReducer::new(rate, settings);
         vr.process(&mut mix);
-        assert!(!vr.is_mono_detected());
+        assert!(!vr.mono_detected);
         assert!(!vr.is_bypassed());
         assert!(!vr.is_source_bypassed(2));
         let (out_mid_db, out_side_db) = mid_side_rms_dbfs(&mix, 4_800);
@@ -500,10 +494,7 @@ mod tests {
         let mut mono = mono_orig.clone();
         vr.process(&mut mono);
 
-        assert!(
-            vr.is_mono_detected(),
-            "L==R stereo must be detected as mono"
-        );
+        assert!(vr.mono_detected, "L==R stereo must be detected as mono");
         assert!(vr.is_bypassed(), "detected mono must report is_bypassed()");
         assert!(
             vr.is_source_bypassed(2),
@@ -521,7 +512,7 @@ mod tests {
         let mut stereo_after = stereo_mix(rate, 1_000.0, 0.35, 330.0, 0.25, 0.4);
         let (in_mid, _) = mid_side_rms_dbfs(&stereo_after, 9_600);
         vr.process(&mut stereo_after);
-        assert!(!vr.is_mono_detected(), "stereo audio must clear mono latch");
+        assert!(!vr.mono_detected, "stereo audio must clear mono latch");
         assert!(!vr.is_bypassed());
         let (out_mid, _) = mid_side_rms_dbfs(&stereo_after, 9_600);
         assert!(

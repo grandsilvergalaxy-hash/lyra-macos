@@ -269,7 +269,7 @@ impl Lyra {
         };
         self.lastfm.busy = true;
         if let Err(err) = rune::task::spawn("lastfm finish auth", move || {
-            let outcome = scrobbler.finish_auth_with_user(&token).map(|session| {
+            let outcome = scrobbler.finish_auth(&token).map(|session| {
                 let cfg = scrobbler.config();
                 let creds = LastFmCredentials {
                     api_key: cfg.api_key.clone(),

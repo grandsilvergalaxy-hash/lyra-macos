@@ -628,16 +628,7 @@ impl FairPlay {
 
     /// Synchronously opens `(adam_id, key_uri)` on an [`FFI_STACK_SIZE`] thread so Apple's
     /// `SVFootHillSessionCtrl::getPersistentKey` caches the lease in `mpl_db/kvs.sqlitedb`.
-    /// Returns true if a valid key context was obtained (fresh or already cached in memory).
-    pub fn warm_key_sync(&self, adam_id: &str, key_uri: &str) -> bool {
-        !matches!(
-            self.warm_key_sync_fresh(adam_id, key_uri),
-            WarmKeyResult::Failed
-        )
-    }
-
-    /// Like [`Self::warm_key_sync`], reporting whether a fresh online key acquisition actually
-    /// ran ([`WarmKeyResult::AcquiredFresh`]) vs reusing an already-in-memory cached key
+    /// Reports whether a fresh online key acquisition actually ran ([`WarmKeyResult::AcquiredFresh`]) vs reusing an already-in-memory cached key
     /// ([`WarmKeyResult::ReusedInMemory`]) along with the key's original online acquisition time.
     ///
     /// When online, an expired (>= 4h) or offline-opened (`None`) non-prefetch track key is

@@ -293,11 +293,6 @@ impl LoudnessMeter {
     pub fn measured_secs(&self) -> f32 {
         self.total_frames as f32 / (self.rate as f32)
     }
-
-    /// Number of 400 ms momentary blocks that exceeded the -70 LUFS absolute gate.
-    pub fn gated_blocks(&self) -> u64 {
-        self.abs_gated_count
-    }
 }
 
 /// Real-time gain normalizer with click-free exponential gain smoothing and soft-knee
@@ -355,11 +350,6 @@ impl GainNormalizer {
     #[inline]
     pub fn is_bypassed(&self) -> bool {
         !self.enabled && (self.current_gain - 1.0).abs() < 1e-5
-    }
-
-    /// Current smoothed linear gain factor.
-    pub fn current_gain(&self) -> f64 {
-        self.current_gain
     }
 
     #[inline(always)]
@@ -493,7 +483,7 @@ mod tests {
         let quiet = stereo_sine(rate, 1_000.0, -78.0, 2.0);
         let mut meter = LoudnessMeter::new(rate, 2);
         meter.add_frames(&quiet);
-        assert_eq!(meter.gated_blocks(), 0);
+        assert_eq!(meter.abs_gated_count, 0);
         assert_eq!(meter.integrated_lufs(), None);
 
         // Relative gate: 2 s of -14 dBFS audio + 4 s of -35 dBFS quiet tail (-21 LU below)
@@ -522,7 +512,7 @@ mod tests {
         let mut gains = Vec::new();
         for _ in 0..4_800 {
             let _ = norm.process_stereo_frame([10_000, 10_000]);
-            gains.push(norm.current_gain());
+            gains.push(norm.current_gain);
         }
         // First sample stays very close to 1.0 (no sudden click step).
         assert!(

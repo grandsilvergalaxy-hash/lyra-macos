@@ -59,15 +59,6 @@ impl ChannelLayout {
         matches!(self, Self::Binaural)
     }
 
-    /// Picks the best output layout for a PipeWire sink advertising `channels`.
-    pub const fn from_sink_channels(channels: u8) -> Self {
-        match channels {
-            8.. => Self::Surround71,
-            6..=7 => Self::Surround51,
-            _ => Self::Stereo,
-        }
-    }
-
     /// Picks the best Atmos output layout for a PipeWire sink with `channels`,
     /// `kind`, and the user's headphone [`SpatialMode`] preference.
     ///
@@ -534,17 +525,6 @@ mod tests {
         // fscod=3 (reserved)
         assert!(dec3_sample_rate(&[0x00, 0x00, 0xc0]).is_err());
         assert!(dec3_sample_rate(&[0x00, 0x00]).is_err());
-
-        assert_eq!(ChannelLayout::from_sink_channels(2), ChannelLayout::Stereo);
-        assert_eq!(ChannelLayout::from_sink_channels(4), ChannelLayout::Stereo);
-        assert_eq!(
-            ChannelLayout::from_sink_channels(6),
-            ChannelLayout::Surround51
-        );
-        assert_eq!(
-            ChannelLayout::from_sink_channels(8),
-            ChannelLayout::Surround71
-        );
 
         // Auto enables binaural on Headphones, Bluetooth & USB DACs, stereo on Speakers/Display.
         assert_eq!(

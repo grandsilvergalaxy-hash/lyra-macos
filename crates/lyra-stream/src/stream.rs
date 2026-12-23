@@ -605,7 +605,7 @@ impl Download {
     }
 
     /// Like [`start`](Self::start), but keeps at most `read_ahead` bytes unread until
-    /// [`uncap`](Self::uncap): the opening of a track that plays next.
+    /// a stream opens on it: the opening of a track that plays next.
     pub fn start_capped(
         agent: ureq::Agent,
         url: String,
@@ -664,11 +664,6 @@ impl Download {
 
     pub fn canceller(&self) -> Canceller {
         Canceller(self.shared.clone())
-    }
-
-    /// Lets the download run [`MAX_READ_AHEAD`] ahead again.
-    pub fn uncap(&self) {
-        self.set_read_ahead(MAX_READ_AHEAD);
     }
 
     fn set_read_ahead(&self, bytes: usize) {
@@ -1471,7 +1466,7 @@ mod tests {
         thread::sleep(Duration::from_millis(100));
         assert_eq!(handle.buffered(), CAP, "read past its cap");
         assert!(!handle.is_complete());
-        download.uncap();
+        download.set_read_ahead(MAX_READ_AHEAD);
         let mut body = Vec::new();
         download.read_to_end(&mut body).unwrap();
         worker.join().unwrap();

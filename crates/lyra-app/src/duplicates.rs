@@ -998,7 +998,6 @@ impl HiddenDuplicates {
         self.store.clone()
     }
 
-    #[allow(dead_code)]
     pub fn restore_store_snapshot(&mut self, prev: HiddenDuplicatesStore, undone_keys: &[String]) {
         self.store = prev;
         if !undone_keys.is_empty() {
@@ -1019,7 +1018,6 @@ impl HiddenDuplicates {
         }
     }
 
-    #[allow(dead_code)]
     pub fn remove_hidden_keys(&mut self, keys: &[String]) {
         for key in keys {
             self.store.hidden_ids.remove(key);

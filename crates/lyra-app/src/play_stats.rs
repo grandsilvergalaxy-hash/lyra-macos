@@ -413,7 +413,7 @@ impl PlayStats {
     }
 
     /// First-launch cutoff timestamp in Unix seconds.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn baseline_unix(&self) -> u64 {
         self.store.baseline_unix
     }
@@ -553,32 +553,7 @@ impl PlayStats {
         count
     }
 
-    /// Most recent recorded play timestamp (Unix seconds) for `track`, if ever played.
-    #[allow(dead_code)]
-    pub fn last_played(&self, track: &Track) -> Option<u64> {
-        let mut latest = 0u64;
-        let id = track.id.trim();
-        if !id.is_empty()
-            && let Some(entry) = self.store.entries.get(id)
-        {
-            latest = latest.max(entry.last_played_unix);
-        }
-        if let Some(cid) = track.cloud_id.as_deref().map(str::trim)
-            && !cid.is_empty()
-            && let Some(entry) = self.store.entries.get(cid)
-        {
-            latest = latest.max(entry.last_played_unix);
-        }
-        if let Some(k) = title_artist_index_key(track)
-            && let Some(entry) = self.store.title_artist_entries.get(&k)
-        {
-            latest = latest.max(entry.last_played_unix);
-        }
-        (latest > 0).then_some(latest)
-    }
-
     /// Snapshot of track ID → play count for Smart Playlists and library views.
-    #[allow(dead_code)]
     pub fn play_counts_snapshot(&self) -> HashMap<String, u32> {
         self.store
             .entries
@@ -757,7 +732,6 @@ mod tests {
         let reloaded = PlayStats::load_from_at(path, first_launch + 999_999);
         assert_eq!(reloaded.baseline_unix(), expected_baseline);
         assert_eq!(reloaded.play_count(&played), 2);
-        assert_eq!(reloaded.last_played(&played), Some(first_launch + 500));
         assert!(!reloaded.is_unplayed(&played));
         assert!(reloaded.is_unplayed(&added));
         assert_eq!(reloaded.play_counts_snapshot().get("697195462"), Some(&2));
@@ -835,7 +809,6 @@ mod tests {
         tick(&mut tracker, &mut stats, 30);
         assert!(!stats.is_unplayed(&new_library));
         assert_eq!(stats.play_count(&new_library), 1);
-        assert_eq!(stats.last_played(&new_library), Some(baseline + 86_430));
 
         // Explicitly added track is unplayed until seeded via recently_played.
         let added = sample_track("added-1", "Golden Hour", "Aurelie Vance");
@@ -874,7 +847,6 @@ mod tests {
         stats.record_play(&catalog_copy, baseline + 500);
         assert!(!stats.is_unplayed(&library_copy));
         assert_eq!(stats.play_count(&library_copy), 1);
-        assert_eq!(stats.last_played(&library_copy), Some(baseline + 500));
 
         // Playing the library copy increments the shared normalized count too.
         stats.record_play(&library_copy, baseline + 900);

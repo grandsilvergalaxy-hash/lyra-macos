@@ -79,12 +79,6 @@ pub fn parse_itunnorm(raw: &str) -> Option<SoundCheck> {
     Some(SoundCheck { gain_db, peak })
 }
 
-/// Parses Apple's `iTunNORM` tag string and returns the Sound Check gain adjustment in dB
-/// relative to -16 LUFS (clamped to `-18.0..=+12.0` dB).
-pub fn parse_itunnorm_db(raw: &str) -> Option<f32> {
-    parse_itunnorm(raw).map(|sc| sc.gain_db)
-}
-
 /// The parsed init segment of the (single) audio track.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Init {
@@ -1581,13 +1575,12 @@ mod tests {
     }
 
     #[test]
-    fn parse_itunnorm_db_and_peak() {
+    fn sound_check_gain_and_peak() {
         // 0x03E8 == 1000 => 0.0 dB; 0x8000 == 32768 => peak 1.0
         let unity = " 000003E8 000003E8 000009C4 000009C4 00024CA8 00024CA8 00008000 00007000 00024CA8 00024CA8";
         let sc = parse_itunnorm(unity).expect("valid unity iTunNORM");
         assert!(sc.gain_db.abs() < 1e-4, "gain={}", sc.gain_db);
         assert!((sc.peak.unwrap() - 1.0).abs() < 1e-4);
-        assert!((parse_itunnorm_db(unity).unwrap()).abs() < 1e-4);
 
         // 0x0FA0 == 4000 => -10 * log10(4) = -6.0206 dB (louder track turned down)
         // Left=2000 (-3.01 dB), Right=4000 (-6.02 dB) -> louder channel (4000) wins.
@@ -1604,21 +1597,21 @@ mod tests {
 
         // Extreme values clamp to [-18.0, +12.0] dB.
         let extreme_loud = "00FFFFFF 00FFFFFF 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000";
-        assert_eq!(parse_itunnorm_db(extreme_loud), Some(-18.0));
+        assert_eq!(parse_itunnorm(extreme_loud).unwrap().gain_db, -18.0);
         let extreme_quiet = "00000001 00000001 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000";
-        assert_eq!(parse_itunnorm_db(extreme_quiet), Some(12.0));
+        assert_eq!(parse_itunnorm(extreme_quiet).unwrap().gain_db, 12.0);
 
         // Invalid strings return None cleanly.
-        assert_eq!(parse_itunnorm_db(""), None);
-        assert_eq!(parse_itunnorm_db("000003E8 000003E8"), None);
+        assert_eq!(parse_itunnorm(""), None);
+        assert_eq!(parse_itunnorm("000003E8 000003E8"), None);
         assert_eq!(
-            parse_itunnorm_db(
+            parse_itunnorm(
                 "00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000"
             ),
             None
         );
         assert_eq!(
-            parse_itunnorm_db(
+            parse_itunnorm(
                 "ZZZZZZZZ 000003E8 000003E8 000003E8 000003E8 000003E8 00007FFF 00007FFF 000003E8 000003E8"
             ),
             None

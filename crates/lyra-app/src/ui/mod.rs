@@ -23,7 +23,6 @@ mod playlists;
 mod radio;
 mod scrobble;
 mod settings;
-#[allow(dead_code)] // Sidebar section moved into `playlists` for unified sidebar hierarchy.
 mod smart_playlist;
 mod sound;
 

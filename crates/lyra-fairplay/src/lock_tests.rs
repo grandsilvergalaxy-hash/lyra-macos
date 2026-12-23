@@ -3,7 +3,7 @@
 
 use crate::signin::{Login, Secret};
 use crate::tests::{TempDir, serial};
-use crate::{Ask, FairPlay, FfiLock, Paths, SIGNING_IN, ffi};
+use crate::{Ask, FairPlay, FfiLock, Paths, SIGNING_IN, WarmKeyResult, ffi};
 use lyra_stream::SampleDecryptor;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_ulong, c_void};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
@@ -493,7 +493,10 @@ fn offline_mode_fails_fast_on_missing_key_and_warm_key_sync_caches_keys() {
 
         FAIL_KEYS.store(false, SeqCst);
         fp.set_offline_mode(false);
-        assert!(fp.warm_key_sync("42", "skd://itunes.apple.com/42"));
+        assert_ne!(
+            fp.warm_key_sync_fresh("42", "skd://itunes.apple.com/42"),
+            WarmKeyResult::Failed
+        );
         let calls_after_warm = CALLS.load(SeqCst);
         // Subsequent open hits the in-memory cache with zero FFI calls.
         fp.decryptor()

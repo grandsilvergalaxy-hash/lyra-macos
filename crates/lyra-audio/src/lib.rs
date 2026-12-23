@@ -383,8 +383,6 @@ struct Controls {
     has_next: AtomicBool,
     /// Prepared next track awaiting transition at Track A's tail.
     next_track: Mutex<Option<Queued>>,
-    /// Incremented by the decode thread when it takes `next_track` to begin transitioning.
-    next_consumed: AtomicU64,
     /// The rate `submitted` counts at.
     rate: AtomicU32,
     /// PipeWire main-loop wakeup channel for instant control response (stop/pause/volume/EQ).
@@ -440,7 +438,6 @@ impl Controls {
             transitions: AtomicU64::new(0),
             has_next: AtomicBool::new(false),
             next_track: Mutex::new(None),
-            next_consumed: AtomicU64::new(0),
             rate: AtomicU32::new(format.rate),
             wake_tx: Mutex::new(None),
             decode_thread: Mutex::new(None),
@@ -763,7 +760,7 @@ impl Controls {
         }
     }
 
-    /// Consumes the queued next track on the decode thread and increments `next_consumed`.
+    /// Consumes the queued next track on the decode thread.
     pub(crate) fn take_next(&self) -> Option<QueuedTrack> {
         self.take_next_if(|_| true)
     }
@@ -783,7 +780,6 @@ impl Controls {
         }
         let taken = slot.take();
         self.has_next.store(false, Ordering::Release);
-        self.next_consumed.fetch_add(1, Ordering::AcqRel);
         taken.map(|next| next.track)
     }
 
@@ -795,16 +791,6 @@ impl Controls {
             (self.notify)();
         }
         id
-    }
-
-    fn active_format(&self) -> Format {
-        let frames = self.submitted.load(Ordering::Acquire);
-        let flipped = self.advance_boundaries(frames);
-        let fmt = lock(&self.clock).format;
-        if flipped && !self.stopped.load(Ordering::Acquire) {
-            (self.notify)();
-        }
-        fmt
     }
 
     fn active_duration(&self) -> Option<Duration> {
@@ -1022,10 +1008,6 @@ impl QueueHandle {
         self.controls.active_track_id()
     }
 
-    pub fn active_format(&self) -> Format {
-        self.controls.active_format()
-    }
-
     pub fn active_duration(&self) -> Option<Duration> {
         self.controls.active_duration()
     }
@@ -1040,10 +1022,6 @@ impl QueueHandle {
 
     pub fn sing_along_bypassed(&self) -> bool {
         self.controls.sing_along_bypassed()
-    }
-
-    pub fn next_consumed(&self) -> u64 {
-        self.controls.next_consumed.load(Ordering::Acquire)
     }
 
     pub fn position(&self) -> Duration {
@@ -1157,11 +1135,6 @@ impl Player {
     /// Track ID currently audible on this player (updates atomically across seamless transitions).
     pub fn active_track_id(&self) -> Option<String> {
         self.controls.active_track_id()
-    }
-
-    /// Format currently active on this player.
-    pub fn active_format(&self) -> Format {
-        self.controls.active_format()
     }
 
     /// Known duration of the active track, if provided.

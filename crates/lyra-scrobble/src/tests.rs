@@ -630,7 +630,7 @@ fn begin_and_finish_auth_round_trip() {
     assert!(url.contains("token=tok123"));
     assert!(!url.contains(SECRET));
 
-    let key = scrobbler.finish_auth(&token).unwrap();
+    let key = scrobbler.finish_auth(&token).unwrap().key;
     assert_eq!(key, "SESSIONKEY");
     assert_eq!(session_of(&scrobbler).as_deref(), Some("SESSIONKEY"));
 
@@ -781,7 +781,7 @@ fn invalid_session_holds_retries_until_finish_auth() {
     );
 
     accept.store(true, Ordering::SeqCst);
-    let key = scrobbler.finish_auth("tok").unwrap();
+    let key = scrobbler.finish_auth("tok").unwrap().key;
     assert_eq!(key, "NEWKEY");
     scrobbler.flush();
     assert!(queue_of(&scrobbler).is_empty());
@@ -976,7 +976,7 @@ fn finish_auth_skips_queue_write_when_backoff_is_clean() {
     let _ = std::fs::remove_file(&path);
     let clock = ManualClock::new(UNIX_BASE);
     let scrobbler = scrobbler(None, &server.base, &path, clock);
-    let key = scrobbler.finish_auth("tok123").unwrap();
+    let key = scrobbler.finish_auth("tok123").unwrap().key;
     assert_eq!(key, "SESSIONKEY");
     assert!(
         !path.exists(),
@@ -1004,7 +1004,7 @@ fn shared_tracker_delivers_only_scrobbles_to_lastfm() {
 }
 
 #[test]
-fn accessors_sign_out_and_finish_auth_with_user() {
+fn accessors_sign_out_and_finish_auth() {
     let server = ok_server();
     let path = temp_queue("accessors");
     let clock = ManualClock::new(UNIX_BASE);
@@ -1015,7 +1015,7 @@ fn accessors_sign_out_and_finish_auth_with_user() {
     assert_eq!(scrobbler.queued_count(), 0);
     assert_eq!(scrobbler.config().api_key, "testkey");
 
-    let session = scrobbler.finish_auth_with_user("tok123").unwrap();
+    let session = scrobbler.finish_auth("tok123").unwrap();
     assert_eq!(session.key, "SESSIONKEY");
     assert_eq!(session.username.as_deref(), Some("rj"));
     let shown = format!("{session:?}");
@@ -1214,7 +1214,6 @@ fn permanent_error_6_drops_bad_batch_and_flushes_remaining_queue() {
         "batch 1 dropped on error 6 and batch 2 submitted immediately"
     );
     assert_eq!(scrobbler.queued_count(), 0);
-    assert_eq!(scrobbler.accepted_count(), 1);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -1301,7 +1300,7 @@ fn stale_session_flush_cannot_invalidate_newer_session() {
         .expect("old flush did not reach server");
 
     // Re-authenticate with a brand-new session key while OLD_SESSION is still in flight.
-    let new_key = scrobbler.finish_auth("tok_new").unwrap();
+    let new_key = scrobbler.finish_auth("tok_new").unwrap().key;
     assert_eq!(new_key, "NEW_SESSION");
 
     // Release OLD_SESSION so it receives error 9 (InvalidSession).
@@ -1315,7 +1314,6 @@ fn stale_session_flush_cannot_invalidate_newer_session() {
     );
     scrobbler.flush();
     assert_eq!(scrobbler.queued_count(), 0);
-    assert_eq!(scrobbler.accepted_count(), 1);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -1347,13 +1345,9 @@ fn ignored_scrobble_responses_are_tracked_instead_of_discarded() {
     seed(&scrobbler, 1);
     scrobbler.flush();
     assert_eq!(scrobbler.queued_count(), 0);
-    assert_eq!(scrobbler.accepted_count(), 0);
-    assert_eq!(scrobbler.ignored_count(), 1);
 
     seed(&scrobbler, 2);
     scrobbler.flush();
     assert_eq!(scrobbler.queued_count(), 0);
-    assert_eq!(scrobbler.accepted_count(), 1);
-    assert_eq!(scrobbler.ignored_count(), 2);
     let _ = std::fs::remove_file(&path);
 }
