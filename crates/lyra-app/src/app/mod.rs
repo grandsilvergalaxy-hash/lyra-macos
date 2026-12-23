@@ -343,6 +343,8 @@ pub struct Lyra {
     pub pending_play: Option<PendingPlay>,
     /// What to do with albums and playlists once they are loaded.
     after_load: Vec<(MenuTarget, AfterLoad)>,
+    /// Counts what replaces or clears the queue, so songs asked for earlier are not added after.
+    pub queue_seq: u64,
 
     pub query: TextEdit,
     pub recent_searches: Vec<String>,
@@ -678,6 +680,7 @@ impl Lyra {
             station_notice: None,
             pending_play: None,
             after_load: Vec::new(),
+            queue_seq: 0,
             query: TextEdit::new(""),
             recent_searches: saved.recent_searches.clone(),
             suggestions: SearchSuggestions::default(),

@@ -384,6 +384,16 @@ fn with_tracks(
     });
 }
 
+/// Queues the target's songs, unless the queue was replaced or cleared while they loaded.
+fn enqueue(s: &mut Lyra, target: &MenuTarget, add: fn(&mut Lyra, Vec<Track>)) {
+    let asked = s.queue_seq;
+    with_tracks(s, target, move |s, tracks| {
+        if s.queue_seq == asked {
+            add(s, tracks);
+        }
+    });
+}
+
 /// Carries out the picked line.
 pub fn run(s: &mut Lyra, tx: &mut Tx, target: &MenuTarget, id: &str) {
     match (id, target) {
@@ -429,8 +439,8 @@ pub fn run(s: &mut Lyra, tx: &mut Tx, target: &MenuTarget, id: &str) {
                 s.open_track_artist(&tr);
             }
         }
-        ("next", _) => with_tracks(s, target, Lyra::play_next),
-        ("last", _) => with_tracks(s, target, Lyra::play_last),
+        ("next", _) => enqueue(s, target, Lyra::play_next),
+        ("last", _) => enqueue(s, target, Lyra::play_last),
         ("play", MenuTarget::Album(a)) => s.play_album(a, Start::Play),
         ("shuffle", MenuTarget::Album(a)) => s.play_album(a, Start::Shuffle),
         ("play", MenuTarget::Playlist(p)) => s.play_playlist(p, Start::Play),
@@ -949,12 +959,68 @@ mod tests {
         ] {
             assert!(tracks_for(&s, &target).is_empty());
             let before = s.queue.upcoming(1000).len();
-            with_tracks(&mut s, &target, Lyra::play_next);
+            enqueue(&mut s, &target, Lyra::play_next);
             assert!(
                 s.queue.upcoming(1000).len() > before,
                 "{target:?} was not queued"
             );
         }
+    }
+
+    /// Puts an album back to loading and returns it.
+    fn loading_album(s: &mut Lyra, id: &str) -> lyra_core::Album {
+        s.load_album(id);
+        match s.albums.insert(id.into(), Load::Loading) {
+            Some(Load::Ready(album)) => album,
+            _ => panic!("{id} did not load"),
+        }
+    }
+
+    fn finish_loading(s: &mut Lyra, album: lyra_core::Album) {
+        s.albums.insert(album.id.clone(), Load::Ready(album));
+        s.resume_pending_play();
+    }
+
+    #[test]
+    fn songs_queued_while_loading_stay_out_of_a_cleared_or_replaced_queue() {
+        let mut s = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        s.sync = true;
+        let target = MenuTarget::Album("album-1".into());
+
+        // Shuffle after Play Next on the same album: the album plays once, shuffled.
+        let album = loading_album(&mut s, "album-1");
+        let songs = album.tracks.iter().filter(|t| t.playable()).count();
+        enqueue(&mut s, &target, Lyra::play_next);
+        s.play_album("album-1", Start::Shuffle);
+        finish_loading(&mut s, album);
+        assert!(s.queue.shuffle());
+        assert_eq!(s.queue.remaining(), songs - 1);
+
+        // Clear Queue after Play Next.
+        let album = loading_album(&mut s, "album-1");
+        enqueue(&mut s, &target, Lyra::play_next);
+        s.clear_queue();
+        finish_loading(&mut s, album);
+        assert_eq!(s.queue.remaining(), 0);
+    }
+
+    #[test]
+    fn songs_queued_behind_a_loading_album_play_after_it_starts() {
+        let mut s = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        s.sync = true;
+        let first = loading_album(&mut s, "album-0");
+        let next = loading_album(&mut s, "album-1");
+        let (first_song, next_song) = (first.tracks[0].id.clone(), next.tracks[0].id.clone());
+        s.play_album("album-0", Start::Track(0));
+        enqueue(
+            &mut s,
+            &MenuTarget::Album("album-1".into()),
+            Lyra::play_next,
+        );
+        finish_loading(&mut s, next);
+        finish_loading(&mut s, first);
+        assert_eq!(s.queue.current().unwrap().id, first_song);
+        assert_eq!(s.queue.upcoming(1)[0].id, next_song);
     }
 
     #[test]

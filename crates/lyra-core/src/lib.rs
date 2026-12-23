@@ -1186,6 +1186,13 @@ pub trait Catalog: Send + Sync {
     fn song(&self, _id: &str) -> Result<Track> {
         Err(Error::NotFound)
     }
+    /// The songs with these catalog or library ids. Leaves out the ones Apple does not have.
+    fn songs(&self, ids: &[&str]) -> Result<Vec<Track>> {
+        ids.iter()
+            .map(|id| self.song(id))
+            .filter(|song| !matches!(song, Err(Error::NotFound)))
+            .collect()
+    }
 
     /// Live radio (`filter[featured]=apple-music-live-radio`), the personal station
     /// (`filter[identity]=personal`), recently played stations, and station genres.

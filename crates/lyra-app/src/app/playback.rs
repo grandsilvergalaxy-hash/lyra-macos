@@ -183,6 +183,7 @@ impl Lyra {
     /// Plays an album, loading it first when its tracks are not here yet (a card's play
     /// button or context menu on a shelf the user has not opened).
     pub fn play_album(&mut self, id: &str, start: Start) {
+        self.queue_seq += 1;
         if let Some(a) = self.albums.get(id).and_then(Load::ready) {
             let tracks = a.tracks.clone();
             self.play_tracks(tracks, start);
@@ -197,6 +198,7 @@ impl Lyra {
 
     /// Plays a playlist, loading it first when its tracks are not here yet.
     pub fn play_playlist(&mut self, id: &str, start: Start) {
+        self.queue_seq += 1;
         if let Some(p) = self.playlists.get(id).and_then(Load::ready) {
             let tracks = p.tracks.clone();
             self.play_tracks(tracks, start);
@@ -260,9 +262,9 @@ impl Lyra {
     }
 
     /// Starts a waiting play request once its album or playlist has finished loading.
-    /// A failed load drops the request.
-    pub(super) fn resume_pending_play(&mut self) {
-        self.run_after_load();
+    /// A failed load drops the request. What else waits for a load runs after it, so songs
+    /// queued behind the request stay behind it.
+    pub(crate) fn resume_pending_play(&mut self) {
         let ready = match &self.pending_play {
             Some(PendingPlay::Album { id, start }) => match self.albums.get(id) {
                 Some(Load::Loading) => return,
@@ -274,12 +276,15 @@ impl Lyra {
                 Some(Load::Ready(playlist)) => Some((playlist.tracks.clone(), *start)),
                 _ => None,
             },
-            Some(PendingPlay::Station { .. } | PendingPlay::Remote(_)) | None => return,
+            Some(PendingPlay::Station { .. } | PendingPlay::Remote(_)) | None => {
+                return self.run_after_load();
+            }
         };
         self.pending_play = None;
         if let Some((tracks, start)) = ready {
             self.play_tracks(tracks, start);
         }
+        self.run_after_load();
     }
 
     /// Queues `tracks` after the current song (or plays them when nothing is queued).
@@ -609,6 +614,7 @@ impl Lyra {
         if self.queue.is_live_station() {
             return;
         }
+        self.queue_seq += 1;
         if self.queue.is_track_station() {
             self.queue_drag = None;
             if self.queue.clear_station_user_queued() {
@@ -1971,6 +1977,15 @@ mod tests {
             done(&mut app);
         }
         assert!(app.now.is_none(), "music started after Stop");
+    }
+
+    #[test]
+    fn a_remote_song_apple_does_not_have_starts_the_next_one() {
+        let mut app = player();
+        let ids = ["170000000000", "gone", "170000000001"];
+        app.play_tracks_from_control(ids.map(String::from).to_vec(), 1);
+        assert_eq!(app.now.as_ref().unwrap().id, "170000000001");
+        assert_eq!(app.queue.track_ids().len(), 2);
     }
 
     #[test]

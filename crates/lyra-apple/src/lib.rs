@@ -1874,6 +1874,28 @@ impl Catalog for AppleMusic {
             .ok_or(lyra_core::Error::NotFound)
     }
 
+    fn songs(&self, ids: &[&str]) -> lyra_core::Result<Vec<Track>> {
+        let (library, catalog): (Vec<&str>, Vec<&str>) =
+            ids.iter().partition(|id| lyra_core::is_library_song_id(id));
+        let catalog_path = format!("/v1/catalog/{}/songs", self.storefront()?);
+        let mut songs = Vec::with_capacity(ids.len());
+        for (ids, path, include) in [
+            // Albums as well take Apple several seconds for a hundred songs.
+            (catalog, catalog_path.as_str(), "library"),
+            (library, "/v1/me/library/songs", "catalog"),
+        ] {
+            for ids in ids.chunks(100) {
+                let query = [("ids", &*ids.join(",")), ("include", include)];
+                match self.get_query_typed::<ApiPage<RawResource>>(path, &query) {
+                    Ok(page) => songs.extend(page.data.into_iter().filter_map(map::into_track)),
+                    Err(lyra_core::Error::NotFound) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(songs)
+    }
+
     fn radio(&self) -> lyra_core::Result<lyra_core::RadioHome> {
         self.load_radio()
     }
@@ -4029,6 +4051,40 @@ mod network_and_cache_tests {
         });
         let client = test_client(&server.base, "us");
         assert_eq!(client.library_songs(0).unwrap().len(), 50);
+    }
+
+    #[test]
+    fn many_songs_load_in_one_request_per_hundred() {
+        let server = FakeAmp::start(|_, path, _| {
+            let ids = path
+                .split("ids=")
+                .nth(1)
+                .unwrap()
+                .split('&')
+                .next()
+                .unwrap();
+            let library = path.starts_with("/v1/me/library/songs");
+            let data: Vec<_> = ids
+                .replace("%2C", ",")
+                .split(',')
+                .map(|id| {
+                    serde_json::json!({
+                        "id": id,
+                        "type": if library { "library-songs" } else { "songs" },
+                        "attributes": { "name": id, "artistName": "A", "playParams": { "id": id } }
+                    })
+                })
+                .collect();
+            Some((200, serde_json::json!({ "data": data }).to_string()))
+        });
+        let client = test_client(&server.base, "us");
+        let mut ids: Vec<String> = (1000..1150).map(|n| n.to_string()).collect();
+        ids.push("i.upload".into());
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let songs = client.songs(&ids).unwrap();
+        assert_eq!(songs.iter().map(|t| &*t.id).collect::<Vec<_>>(), ids);
+        assert_eq!(server.count_matching("/v1/catalog/us/songs?"), 2);
+        assert_eq!(server.count_matching("/v1/me/library/songs?"), 1);
     }
 
     #[test]
