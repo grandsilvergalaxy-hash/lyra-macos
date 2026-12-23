@@ -3,7 +3,7 @@
 # so this package neither provides nor conflicts with them.
 
 pkgname=lyra-bin
-pkgver=0.6.3
+pkgver=0.6.4
 pkgrel=1
 pkgdesc='Native Linux Apple Music desktop client with lossless ALAC playback'
 # Add 'aarch64' once GitHub Releases publish prebuilt ARM64 tarballs.
@@ -30,7 +30,7 @@ options=('!strip' '!debug')
 install="${pkgname}.install"
 
 source_x86_64=("Lyra-${pkgver}-x86_64.tar.gz::${url}/releases/download/v${pkgver}/Lyra-${pkgver}-x86_64.tar.gz")
-sha256sums_x86_64=('8e335f500e35f689736dcae8de0303186f581a68d6f012c361585eda6e27d223')
+sha256sums_x86_64=('a46b4b11c5252b820a5e3e8be0a7e49a2a20495effbd412ea420bd2c148b357e')
 
 package() {
     local src="$srcdir/lyra"
