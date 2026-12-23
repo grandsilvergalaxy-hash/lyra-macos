@@ -1,6 +1,7 @@
 //! Catalog, library, favorites, lyrics, and artwork loading.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::Duration;
 
 use lyra_core::{Album, Item, LibraryAdd, Lyrics, Playlist, RadioHome, Shelf, Track};
 
@@ -946,7 +947,7 @@ impl Lyra {
                     s.want_art(p.artwork.as_ref(), crate::art::LARGE);
                     s.want_arts(
                         p.tracks.iter().map(|t| t.artwork.as_ref()),
-                        crate::art::SMALL,
+                        crate::art::THUMB,
                         16,
                     );
                 }
@@ -1164,7 +1165,7 @@ impl Lyra {
         if self.sync || matches!(&self.page, Page::Artist(cur) if cur == artist_id) {
             self.want_arts(
                 added.iter().map(|t| t.artwork.as_ref()),
-                crate::art::SMALL,
+                crate::art::THUMB,
                 ART_PREFETCH_CAP,
             );
         }
@@ -1255,7 +1256,7 @@ impl Lyra {
                 if s.on_library_tab(LibTab::Songs) {
                     s.want_arts(
                         songs.iter().map(|t| t.artwork.as_ref()),
-                        crate::art::SMALL,
+                        crate::art::THUMB,
                         20,
                     );
                 }
@@ -1495,7 +1496,7 @@ impl Lyra {
                 if s.on_library_tab(LibTab::Artists) {
                     s.want_arts(
                         list.iter().map(|a| a.artwork.as_ref()),
-                        crate::art::SMALL,
+                        crate::art::THUMB,
                         ART_PREFETCH_CAP,
                     );
                 }
@@ -1791,6 +1792,11 @@ impl Lyra {
         }
     }
 
+    /// Takes in the covers that finished loading. True when any of them changes the view.
+    pub fn drain_art(&mut self) -> bool {
+        self.art.finish_batch(self.art_queue.drain()) > 0
+    }
+
     pub fn want_art(&mut self, art: Option<&lyra_core::Artwork>, px: u32) {
         let Some(art) = art.filter(|a| !a.url_template.is_empty()) else {
             return;
@@ -1828,9 +1834,15 @@ impl Lyra {
         let outcome =
             self.art_loader
                 .enqueue(req, Some(self.be.clone()), move |tpl, side, decoded| {
-                    handle.update_if(move |s, _| {
-                        s.art.finish(tpl, side, decoded);
-                        true
+                    // Covers that arrive together are shown together, in one redraw.
+                    handle.update_if(move |s, tx| {
+                        let first = s.art_queue.push(tpl, side, decoded);
+                        if side >= crate::art::LARGE {
+                            tx.wake_after(Duration::ZERO);
+                        } else if first {
+                            tx.wake_after(Duration::from_millis(16));
+                        }
+                        false
                     });
                 });
         for (evicted_tpl, evicted_px) in outcome.evicted {

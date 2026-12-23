@@ -13,7 +13,7 @@ use lyra_core::{
 use rune::{AppHandle, Latest, TextEdit, WindowHandle};
 use serde::{Deserialize, Serialize};
 
-use crate::art::{ArtCache, ArtLoader};
+use crate::art::{ArtCache, ArtDeliveryQueue, ArtLoader};
 use crate::backend::Backend;
 use crate::notify::Notifier;
 use crate::progress::Progress;
@@ -422,6 +422,8 @@ pub struct Lyra {
     pub lyric_hand: crate::ui::lyrics::HandScroll,
     pub art: ArtCache,
     pub(super) art_loader: ArtLoader,
+    /// Covers that finished loading since the last poll.
+    pub(super) art_queue: ArtDeliveryQueue,
     status_in_flight: bool,
     status_wake: bool,
     last_status: f64,
@@ -722,6 +724,7 @@ impl Lyra {
             lyric_hand: crate::ui::lyrics::HandScroll::new(),
             art: ArtCache::default(),
             art_loader: ArtLoader::new(saved.offline_mode),
+            art_queue: ArtDeliveryQueue::default(),
             status_in_flight: false,
             status_wake: false,
             last_status: -1.0,

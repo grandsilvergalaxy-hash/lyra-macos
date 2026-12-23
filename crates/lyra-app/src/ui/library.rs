@@ -389,6 +389,121 @@ fn artists(s: &Lyra, w: f32, t: Theme) -> El {
     )
 }
 
+const ARTIST_LETTER_H: f32 = 28.0;
+const ARTIST_ROW_H: f32 = 36.0;
+
+#[derive(Clone, Copy)]
+enum ArtistEntry {
+    Letter(&'static str),
+    /// Index into the library's artists.
+    Artist(usize),
+}
+
+/// The artists under their first letters. Only the rows on screen are built.
+fn artist_rows(
+    s: &Lyra,
+    all: &[lyra_core::Artist],
+    shown: &[usize],
+    selected: Option<&str>,
+    t: Theme,
+) -> El {
+    let mut entries = Vec::with_capacity(shown.len() + 27);
+    let mut letter = "";
+    for &idx in shown {
+        let next = sort::section_letter_str(&all[idx].name);
+        if next != letter {
+            letter = next;
+            entries.push(ArtistEntry::Letter(next));
+        }
+        entries.push(ArtistEntry::Artist(idx));
+    }
+    let entries: Arc<[ArtistEntry]> = entries.into();
+    let ver = (
+        s.lib_artists.ready().map(|list| list.as_ptr() as usize),
+        shown.as_ptr() as usize,
+        shown.len(),
+        shown.first().map(|&i| all[i].id.as_str()),
+        shown.last().map(|&i| all[i].id.as_str()),
+        s.artist_filter.text.as_str(),
+        s.library_sort.artists_desc,
+    );
+    let (keys, heights) = (Arc::clone(&entries), Arc::clone(&entries));
+    let selected = selected.map(str::to_owned);
+    col()
+        .key("artist-list-rows")
+        .w_full()
+        .gap(1.0)
+        .growth(GrowthSpec::default())
+        .virtual_rows_key_with(
+            entries.len(),
+            ARTIST_ROW_H,
+            move |s: &Lyra, i, emit| match keys.get(i) {
+                Some(ArtistEntry::Letter(letter)) => {
+                    kit::emit_indexed_key("letter-", letter, i, emit);
+                }
+                Some(&ArtistEntry::Artist(idx)) => {
+                    let id = library_artist(s, idx).map_or("", |a| a.id.as_str());
+                    kit::emit_indexed_key("lib-artist-", id, i, emit);
+                }
+                None => {}
+            },
+            move |s: &Lyra, i| match entries.get(i) {
+                Some(ArtistEntry::Letter(letter)) => row()
+                    .key(format!("letter-{letter}-{i}"))
+                    .w_full()
+                    .h(ARTIST_LETTER_H)
+                    .pb(2.0)
+                    .px(8.0)
+                    .items_end()
+                    .child(kit::label(*letter, theme::SIDEBAR_SECTION, t.text3)),
+                Some(&ArtistEntry::Artist(idx)) => match library_artist(s, idx) {
+                    Some(a) => artist_row(s, a, i, selected.as_deref() == Some(&*a.id), t),
+                    None => el(),
+                },
+                None => el(),
+            },
+        )
+        .virtual_row_heights(move |_: &Lyra, i| match heights.get(i) {
+            Some(ArtistEntry::Letter(_)) => ARTIST_LETTER_H,
+            _ => ARTIST_ROW_H,
+        })
+        .virtual_row_heights_version(ver)
+        .virtual_rows_version(ver)
+        .virtual_overscan(1.0, 0.5)
+        .virtual_fill(VirtualFill::Lazy)
+}
+
+fn library_artist(s: &Lyra, idx: usize) -> Option<&lyra_core::Artist> {
+    s.lib_artists.ready()?.get(idx)
+}
+
+fn artist_row(s: &Lyra, a: &lyra_core::Artist, i: usize, on: bool, t: Theme) -> El {
+    let id = a.id.clone();
+    let row = row()
+        .key(format!("lib-artist-{}-{i}", a.id))
+        .w_full()
+        .h(ARTIST_ROW_H)
+        .px(8.0)
+        .gap(10.0)
+        .center_y()
+        .radius(8.0)
+        .role("button")
+        .label(a.name.as_str())
+        .focusable(true)
+        .hover(if on { Color::TRANSPARENT } else { t.hover })
+        .on_press(move |s: &mut Lyra| s.open_library_artist(&id))
+        .child(kit::artwork(s, a.artwork.as_ref(), 28.0, 28.0, 14.0, t))
+        .child(
+            text(a.name.as_str())
+                .font(if on { theme::BODY_STRONG } else { theme::BODY })
+                .color(t.text)
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        );
+    if on { row.fill(t.glass.sel) } else { row }
+}
+
 fn artist_panes(s: &Lyra, all: &[lyra_core::Artist], shown: &[usize], w: f32, t: Theme) -> El {
     let stacked = w < 720.0;
     let list_w = if stacked { w } else { 248.0_f32.min(w * 0.36) };
@@ -401,56 +516,14 @@ fn artist_panes(s: &Lyra, all: &[lyra_core::Artist], shown: &[usize], w: f32, t:
         .library_artist_id
         .as_deref()
         .filter(|id| shown.iter().any(|&i| all[i].id == *id));
-    let mut list = col().key("artist-list").gap(1.0);
+    let mut list = col()
+        .key("artist-list")
+        .child(artist_rows(s, all, shown, selected, t));
     list = if stacked {
         list.w_full()
     } else {
         list.w(list_w).shrink().pr(12.0)
     };
-    let mut letter = "";
-    for &idx in shown {
-        let a = &all[idx];
-        let next = sort::section_letter_str(&a.name);
-        if next != letter {
-            letter = next;
-            list = list.child(
-                el().key(format!("letter-{letter}"))
-                    .w_full()
-                    .pt(10.0)
-                    .pb(2.0)
-                    .px(8.0)
-                    .child(kit::label(letter, theme::SIDEBAR_SECTION, t.text3)),
-            );
-        }
-        let on = selected == Some(a.id.as_str());
-        let id = a.id.clone();
-        let mut r = row()
-            .key(format!("lib-artist-{}", a.id))
-            .w_full()
-            .h(36.0)
-            .px(8.0)
-            .gap(10.0)
-            .center_y()
-            .radius(8.0)
-            .role("button")
-            .label(a.name.as_str())
-            .focusable(true)
-            .hover(if on { Color::TRANSPARENT } else { t.hover })
-            .on_press(move |s: &mut Lyra| s.open_library_artist(&id))
-            .child(kit::artwork(s, a.artwork.as_ref(), 28.0, 28.0, 14.0, t))
-            .child(
-                text(a.name.as_str())
-                    .font(if on { theme::BODY_STRONG } else { theme::BODY })
-                    .color(t.text)
-                    .grow(1.0)
-                    .shrink()
-                    .truncate(),
-            );
-        if on {
-            r = r.fill(t.glass.sel);
-        }
-        list = list.child(r);
-    }
     if stacked {
         if s.lib_artist_detail_open
             && let Some(id) = selected
@@ -1830,6 +1903,35 @@ mod tests {
         check_alignment(&mut rt_bp, "breakpoint-queue-open", true);
         rt_bp.click("queue-toggle");
         check_alignment(&mut rt_bp, "breakpoint-queue-close", false);
+    }
+
+    #[test]
+    fn a_long_artist_list_builds_only_the_rows_on_screen() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.go(Page::Library(LibTab::Artists));
+        let artist = |i: u32| lyra_core::Artist {
+            id: format!("many-{i:03}"),
+            name: format!("{}{i:03}", char::from(b'A' + (i / 40) as u8)),
+            ..Default::default()
+        };
+        app.lib_artists = Load::Ready((0..1_000).map(artist).collect());
+        app.lib_view_cache.get_mut().clear();
+        let mut rt = Runtime::new(app, crate::ui::view, (1200.0, 800.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.1);
+        let rows = |rt: &Runtime<Lyra>| -> Vec<String> {
+            let keys = rt.elements().into_iter().filter_map(|e| e.key);
+            keys.filter(|k| k.starts_with("lib-artist-many-")).collect()
+        };
+        let built = rows(&rt);
+        assert!(built.iter().any(|k| k.contains("many-000")), "{built:?}");
+        assert!(built.len() < 80, "{} rows built", built.len());
+        assert!(rt.find("letter-A-0").is_some());
+        // Every row still has its place, so the page is as long as the whole list.
+        let list = rt.presented("artist-list-rows").unwrap().0;
+        assert!(list[3] > 1_000.0 * ARTIST_ROW_H);
     }
 
     #[test]

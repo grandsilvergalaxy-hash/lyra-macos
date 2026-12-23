@@ -189,6 +189,7 @@ fn poll(s: &mut Lyra, t: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     changed |= s.drain_search();
+    changed |= s.drain_art();
     changed |= s.tick(t, tx);
     changed |= s.tick_downloads(tx);
     changed |= s.tick_updates(tx);

@@ -4,23 +4,37 @@
 //! placeholder from `Artwork::bg_color` (see `ui::art`).
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use lyra_core::Artwork;
 use rune::Pixels;
+use sha2::{Digest, Sha256};
 
 use crate::backend::Backend;
 use crate::theme::Palette;
 
-/// Card and row artwork, in pixels (2× a 180 pt card).
+/// Compact list-row and sidebar thumbnails (22–48 pt logical, ~8× smaller than `SMALL`).
+pub const THUMB: u32 = 128;
+/// Card and medium artwork, in pixels (2× a 180 pt card).
 pub const SMALL: u32 = 360;
 /// Heroes and full-screen Now Playing.
 pub const LARGE: u32 = 600;
-const CAP: usize = 96;
-/// Upper bound on decoded RGBA pixel memory kept in RAM (~48 MiB).
-const MAX_BYTES: usize = 48 * 1024 * 1024;
+const CAP: usize = 512;
+/// Upper bound on decoded RGBA pixel footprint tracked in RAM (~160 MiB).
+const MAX_BYTES: usize = 160 * 1024 * 1024;
+/// Upper bound on persistent on-disk encoded artwork cache (~256 MiB).
+const DISK_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum pending background disk-cache writes buffered before dropping new writes cleanly.
+const MAX_QUEUED_DISK_WRITES: usize = 64;
+/// Maximum concurrent worker threads re-decoding GPU-evicted artwork from disk cache.
+const MAX_DISK_RELOAD_WORKERS: usize = 2;
+/// Maximum pending disk-cache GPU reload requests before falling back to normal fetch.
+const MAX_QUEUED_DISK_RELOADS: usize = 64;
 /// Hard ceiling on concurrent artwork download & decode worker threads / HTTP sockets.
 pub const MAX_CONCURRENT_FETCHES: usize = 8;
 /// Maximum pending artwork requests buffered in the priority queue before oldest thumbnails drop.
@@ -33,17 +47,84 @@ const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 4;
 const ART_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
+/// Maps a logical display side (in points) to the smallest decode bucket that keeps it sharp.
+pub fn art_side(logical_px: f32) -> u32 {
+    if logical_px >= 220.0 {
+        LARGE
+    } else if logical_px <= 48.0 {
+        THUMB
+    } else {
+        SMALL
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum SizeTier {
+    Thumb = 0,
+    Small = 1,
+    Large = 2,
+}
+
+fn tier_for(px: u32) -> SizeTier {
+    if px >= LARGE {
+        SizeTier::Large
+    } else if px <= THUMB {
+        SizeTier::Thumb
+    } else {
+        SizeTier::Small
+    }
+}
+
 pub struct Art {
     pub px: Pixels,
     pub palette: Palette,
+    palette_computed: bool,
     bytes: usize,
 }
 
-/// A decoded image, built on a worker and turned into `Pixels` on the UI thread.
+/// A decoded image built on a worker thread with GPU-only `Pixels` already populated.
 pub struct Decoded {
-    side: u32,
-    rgba: Vec<u8>,
-    palette: Palette,
+    px: Pixels,
+    palette: Option<Palette>,
+    bytes: usize,
+}
+
+/// One completed artwork decode delivered from a worker thread to the UI thread.
+pub type ArtCompletion = (String, u32, Option<Decoded>);
+
+#[derive(Default)]
+struct DeliveryState {
+    pending: Vec<ArtCompletion>,
+    wake_scheduled: bool,
+}
+
+/// Thread-safe coalescing delivery queue so concurrent artwork worker completions can be
+/// committed in a single UI pass via [`ArtCache::finish_batch`].
+#[derive(Default)]
+pub struct ArtDeliveryQueue {
+    state: Mutex<DeliveryState>,
+}
+
+impl ArtDeliveryQueue {
+    /// Enqueues one worker completion. Returns `true` only on the first completion since the
+    /// last [`drain`](Self::drain), telling the caller to schedule one coalesced UI wakeup.
+    pub fn push(&self, template: String, px: u32, decoded: Option<Decoded>) -> bool {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.pending.push((template, px, decoded));
+        if s.wake_scheduled {
+            false
+        } else {
+            s.wake_scheduled = true;
+            true
+        }
+    }
+
+    /// Drains every queued completion and re-arms the wake latch for future completions.
+    pub fn drain(&self) -> Vec<ArtCompletion> {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.wake_scheduled = false;
+        std::mem::take(&mut s.pending)
+    }
 }
 
 #[derive(Default)]
@@ -51,39 +132,85 @@ enum Slot {
     #[default]
     Empty,
     Loading,
-    Ready(Art),
+    Ready(Box<Art>),
     Missing,
 }
 
 #[derive(Default)]
 struct Entry {
+    thumb: Slot,
     small: Slot,
     large: Slot,
+    /// Generation stamp for O(1) lazy LRU eviction.
+    stamp: u64,
+    /// True while this entry is accounted for in `ArtCache::lru_entries`.
+    in_lru: bool,
 }
 
 impl Entry {
-    fn slot(&self, large: bool) -> &Slot {
-        if large { &self.large } else { &self.small }
+    fn slot(&self, tier: SizeTier) -> &Slot {
+        match tier {
+            SizeTier::Thumb => &self.thumb,
+            SizeTier::Small => &self.small,
+            SizeTier::Large => &self.large,
+        }
     }
-    fn slot_mut(&mut self, large: bool) -> &mut Slot {
-        if large {
-            &mut self.large
+
+    fn slot_mut(&mut self, tier: SizeTier) -> &mut Slot {
+        match tier {
+            SizeTier::Thumb => &mut self.thumb,
+            SizeTier::Small => &mut self.small,
+            SizeTier::Large => &mut self.large,
+        }
+    }
+
+    fn highest_ready_tier(&self) -> Option<SizeTier> {
+        if matches!(&self.large, Slot::Ready(a) if !a.px.needs_reload()) {
+            Some(SizeTier::Large)
+        } else if matches!(&self.small, Slot::Ready(a) if !a.px.needs_reload()) {
+            Some(SizeTier::Small)
+        } else if matches!(&self.thumb, Slot::Ready(a) if !a.px.needs_reload()) {
+            Some(SizeTier::Thumb)
         } else {
-            &mut self.small
+            None
         }
     }
+
     fn best(&self) -> Option<&Art> {
-        match (&self.large, &self.small) {
-            (Slot::Ready(a), _) | (_, Slot::Ready(a)) => Some(a),
-            _ => None,
+        for slot in [&self.large, &self.small, &self.thumb] {
+            if let Slot::Ready(a) = slot
+                && !a.px.needs_reload()
+            {
+                return Some(a);
+            }
         }
+        None
     }
+
+    fn best_palette(&self) -> Option<Palette> {
+        for slot in [&self.large, &self.small, &self.thumb] {
+            if let Slot::Ready(a) = slot
+                && a.palette_computed
+            {
+                return Some(a.palette);
+            }
+        }
+        None
+    }
+
+    fn is_all_empty(&self) -> bool {
+        matches!(
+            (&self.thumb, &self.small, &self.large),
+            (Slot::Empty, Slot::Empty, Slot::Empty)
+        )
+    }
+
     fn bytes(&self) -> usize {
         let size = |s: &Slot| match s {
             Slot::Ready(a) => a.bytes,
             _ => 0,
         };
-        size(&self.small) + size(&self.large)
+        size(&self.thumb) + size(&self.small) + size(&self.large)
     }
 }
 
@@ -91,144 +218,584 @@ impl Entry {
 pub struct ArtCache {
     /// Keyed by `Artwork::url_template` so lookups need zero string formatting or allocation.
     map: HashMap<String, Entry>,
-    /// Finished entries, least recently requested first.
-    order: VecDeque<String>,
-    /// Total decoded RGBA bytes currently held across all entries.
+    /// Lazy generation-stamped LRU queue: `(template, stamp)`. Stale stamps are skipped in O(1).
+    lru: VecDeque<(String, u64)>,
+    /// Monotonic stamp counter for O(1) LRU touch/insert.
+    lru_seq: u64,
+    /// Number of unique finished entries currently tracked in `lru`.
+    lru_entries: usize,
+    /// Total decoded RGBA footprint currently tracked across all entries.
     bytes: usize,
 }
 
 impl ArtCache {
     /// Marks `template` at size `px` as wanted. True when the caller should fetch it; a repeat
-    /// request for a ready image only refreshes its place in the LRU.
+    /// request for a ready image only refreshes its place in the LRU in O(1).
     pub fn claim(&mut self, template: &str, px: u32) -> bool {
-        let large = px >= LARGE;
-        if let Some(entry) = self.map.get_mut(template) {
-            // Never downgrade: if the large variant is already ready, satisfy small requests too.
-            if !large && matches!(entry.large, Slot::Ready(_)) {
-                touch_order(&mut self.order, template);
-                return false;
+        let tier = tier_for(px);
+        let mut compact = false;
+        let existing = if let Some(entry) = self.map.get_mut(template) {
+            // Never downgrade: if an equal or larger tier is already ready, satisfy this request.
+            if entry
+                .highest_ready_tier()
+                .is_some_and(|ready| ready >= tier)
+            {
+                if entry.in_lru && entry.stamp != self.lru_seq {
+                    self.lru_seq = self.lru_seq.wrapping_add(1);
+                    let stamp = self.lru_seq;
+                    entry.stamp = stamp;
+                    self.lru.push_back((template.to_string(), stamp));
+                    compact = true;
+                }
+                Some(false)
+            } else {
+                let needs_load = match entry.slot(tier) {
+                    Slot::Empty => true,
+                    Slot::Ready(a) => a.px.needs_reload(),
+                    Slot::Loading | Slot::Missing => false,
+                };
+                if needs_load {
+                    let before = entry.bytes();
+                    *entry.slot_mut(tier) = Slot::Loading;
+                    self.bytes = self.bytes.saturating_sub(before) + entry.bytes();
+                }
+                Some(needs_load)
             }
-            return match entry.slot(large) {
-                Slot::Empty => {
-                    *entry.slot_mut(large) = Slot::Loading;
-                    true
-                }
-                Slot::Ready(_) => {
-                    touch_order(&mut self.order, template);
-                    false
-                }
-                Slot::Loading | Slot::Missing => false,
-            };
+        } else {
+            None
+        };
+        if compact {
+            self.maybe_compact_lru();
+        }
+        if let Some(accepted) = existing {
+            return accepted;
         }
         let mut entry = Entry::default();
-        *entry.slot_mut(large) = Slot::Loading;
+        *entry.slot_mut(tier) = Slot::Loading;
         self.map.insert(template.to_string(), entry);
         true
     }
 
     pub fn finish(&mut self, template: String, px: u32, decoded: Option<Decoded>) {
-        let large = px >= LARGE;
-        // A slow thumbnail may finish after its large replacement.
-        if !large
-            && self
-                .map
-                .get(&template)
-                .is_some_and(|e| matches!(e.large, Slot::Ready(_)))
+        self.finish_inner(template, px, decoded);
+    }
+
+    /// Commits a batch of worker completions in one pass, returning how many entries updated.
+    pub fn finish_batch(&mut self, items: impl IntoIterator<Item = ArtCompletion>) -> usize {
+        let mut applied = 0usize;
+        for (template, px, decoded) in items {
+            if self.finish_inner(template, px, decoded) {
+                applied += 1;
+            }
+        }
+        applied
+    }
+
+    fn finish_inner(&mut self, template: String, px: u32, decoded: Option<Decoded>) -> bool {
+        let tier = tier_for(px);
+        // A slow smaller variant may finish after a larger replacement is already ready.
+        if self
+            .map
+            .get(&template)
+            .and_then(Entry::highest_ready_tier)
+            .is_some_and(|ready| ready > tier)
         {
-            return;
+            return false;
         }
         let slot = decoded.map_or(Slot::Missing, |d| {
-            let bytes = d.rgba.len();
-            let px = Pixels::new();
-            px.set(d.side, d.side, d.rgba);
-            Slot::Ready(Art {
-                px,
-                palette: d.palette,
-                bytes,
-            })
+            let (palette, palette_computed) = match d.palette {
+                Some(p) => (p, true),
+                None => (Palette::default(), false),
+            };
+            Slot::Ready(Box::new(Art {
+                px: d.px,
+                palette,
+                palette_computed,
+                bytes: d.bytes,
+            }))
         });
+        let is_ready = matches!(slot, Slot::Ready(_));
         let entry = self.map.entry(template.clone()).or_default();
         let before = entry.bytes();
-        // Once the large image is ready, release the smaller buffer (~518 KB) immediately.
-        if large && matches!(slot, Slot::Ready(_)) {
-            entry.small = Slot::Empty;
+        // Once a larger image is ready, release smaller buffers immediately.
+        if is_ready {
+            match tier {
+                SizeTier::Large => {
+                    entry.small = Slot::Empty;
+                    entry.thumb = Slot::Empty;
+                }
+                SizeTier::Small => {
+                    entry.thumb = Slot::Empty;
+                }
+                SizeTier::Thumb => {}
+            }
         }
-        *entry.slot_mut(large) = slot;
+        *entry.slot_mut(tier) = slot;
         self.bytes = self.bytes.saturating_sub(before) + entry.bytes();
+
         // A failed fetch used to stay in the map forever and not count toward the cap.
         // Remembering it lets a later visit retry once the failure has been evicted,
         // and a second finish of the same cover cannot evict the image it just stored.
-        remember(&mut self.order, &mut self.map, &mut self.bytes, template);
+        let was_in_lru = entry.in_lru;
+        self.lru_seq = self.lru_seq.wrapping_add(1);
+        let stamp = self.lru_seq;
+        entry.stamp = stamp;
+        entry.in_lru = true;
+        if !was_in_lru {
+            self.lru_entries += 1;
+        }
+        self.lru.push_back((template, stamp));
+        self.evict_if_needed();
+        self.maybe_compact_lru();
+        true
     }
 
-    /// The best decoded image for `art`, large first. Zero allocations.
+    /// The best decoded image for `art`, largest tier first. Zero allocations.
     pub fn get(&self, art: Option<&Artwork>) -> Option<&Art> {
         let art = art.filter(|a| !a.url_template.is_empty())?;
         self.map.get(&art.url_template)?.best()
     }
 
-    /// The palette to tint with: the image's own colours once decoded, Apple's hints before.
+    /// The palette to tint with: the image's own extracted colours once `LARGE` decoded,
+    /// Apple's colour hints before (or for `THUMB` / `SMALL` covers where extraction is skipped).
     pub fn palette(&self, art: Option<&Artwork>) -> Palette {
-        self.get(art)
-            .map(|a| a.palette)
-            .unwrap_or_else(|| Palette::from_artwork(art))
+        if let Some(a) = art.filter(|a| !a.url_template.is_empty())
+            && let Some(p) = self.map.get(&a.url_template).and_then(Entry::best_palette)
+        {
+            return p;
+        }
+        Palette::from_artwork(art)
     }
 
     /// Clears cached `Missing` slots so artwork skipped while in Offline Mode can load online.
     pub fn clear_missing(&mut self) {
+        let lru_entries = &mut self.lru_entries;
         self.map.retain(|_, entry| {
+            if matches!(entry.thumb, Slot::Missing) {
+                entry.thumb = Slot::Empty;
+            }
             if matches!(entry.small, Slot::Missing) {
                 entry.small = Slot::Empty;
             }
             if matches!(entry.large, Slot::Missing) {
                 entry.large = Slot::Empty;
             }
-            !matches!((&entry.small, &entry.large), (Slot::Empty, Slot::Empty))
+            if entry.is_all_empty() {
+                if entry.in_lru {
+                    *lru_entries = lru_entries.saturating_sub(1);
+                }
+                false
+            } else {
+                true
+            }
         });
-        self.order.retain(|key| self.map.contains_key(key));
     }
 
     /// Releases a `Loading` slot back to `Empty` when its queued request was evicted or cancelled
     /// before starting, so a later visit can claim and fetch it again.
     pub fn cancel(&mut self, template: &str, px: u32) {
-        let large = px >= LARGE;
+        let tier = tier_for(px);
         let remove = if let Some(entry) = self.map.get_mut(template) {
-            if matches!(entry.slot(large), Slot::Loading) {
-                *entry.slot_mut(large) = Slot::Empty;
+            if matches!(entry.slot(tier), Slot::Loading) {
+                *entry.slot_mut(tier) = Slot::Empty;
             }
-            matches!((&entry.small, &entry.large), (Slot::Empty, Slot::Empty))
+            entry.is_all_empty()
         } else {
             false
         };
-        if remove {
-            self.map.remove(template);
-            self.order.retain(|key| key != template);
+        if remove && let Some(removed) = self.map.remove(template) {
+            if removed.in_lru {
+                self.lru_entries = self.lru_entries.saturating_sub(1);
+            }
+            self.bytes = self.bytes.saturating_sub(removed.bytes());
+        }
+    }
+
+    fn evict_if_needed(&mut self) {
+        while self.lru_entries > CAP || (self.lru_entries > 1 && self.bytes > MAX_BYTES) {
+            let Some((old_key, old_stamp)) = self.lru.pop_front() else {
+                break;
+            };
+            let is_current = self
+                .map
+                .get(&old_key)
+                .is_some_and(|e| e.in_lru && e.stamp == old_stamp);
+            if !is_current {
+                continue;
+            }
+            if let Some(removed) = self.map.remove(&old_key) {
+                self.bytes = self.bytes.saturating_sub(removed.bytes());
+                self.lru_entries = self.lru_entries.saturating_sub(1);
+            }
+        }
+    }
+
+    fn maybe_compact_lru(&mut self) {
+        if self.lru.len() > CAP * 4 {
+            let map = &self.map;
+            self.lru
+                .retain(|(k, stamp)| map.get(k).is_some_and(|e| e.in_lru && e.stamp == *stamp));
         }
     }
 }
 
-fn touch_order(order: &mut VecDeque<String>, key: &str) {
-    if let Some(i) = order.iter().position(|u| u == key)
-        && let Some(u) = order.remove(i)
-    {
-        order.push_back(u);
+// ── Bounded persistent disk artwork cache (~256 MiB LRU) ────────────────────
+
+/// Default persistent artwork disk cache directory (`~/.cache/lyra/art/`).
+pub fn disk_cache_dir() -> Option<PathBuf> {
+    dirs::cache_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join(".cache")))
+        .map(|d| d.join("lyra").join("art"))
+}
+
+fn disk_cache_filename(template: &str, side: u32) -> String {
+    let digest = Sha256::digest(template.as_bytes());
+    let hex = crate::setup::hex(digest.as_slice());
+    format!("{hex}_{side}.img")
+}
+
+struct DiskArtCache {
+    dir: PathBuf,
+    max_bytes: u64,
+}
+
+impl DiskArtCache {
+    fn new(dir: PathBuf, max_bytes: u64) -> Self {
+        Self { dir, max_bytes }
+    }
+
+    fn entry_path(&self, template: &str, side: u32) -> PathBuf {
+        self.dir.join(disk_cache_filename(template, side))
+    }
+
+    fn read_with_path(&self, template: &str, side: u32) -> Option<(Vec<u8>, PathBuf)> {
+        let path = self.entry_path(template, side);
+        let bytes = read_cached_image_file(&path)?;
+        Some((bytes, path))
+    }
+
+    fn enqueue_write(&self, template: &str, side: u32, bytes: Vec<u8>) {
+        if bytes.is_empty() || (bytes.len() as u64) > MAX_IMAGE_BYTES {
+            return;
+        }
+        let path = self.entry_path(template, side);
+        disk_cache_writer().enqueue(DiskWriteJob {
+            dir: self.dir.clone(),
+            dest: path,
+            max_bytes: self.max_bytes,
+            bytes,
+        });
+    }
+
+    #[cfg(test)]
+    fn write_sync(&self, template: &str, side: u32, bytes: &[u8]) -> io::Result<PathBuf> {
+        let dest = self.entry_path(template, side);
+        write_cached_image_atomic(&self.dir, &dest, bytes)?;
+        prune_disk_cache_dir(&self.dir, self.max_bytes);
+        Ok(dest)
     }
 }
 
-fn remember(
-    order: &mut VecDeque<String>,
-    map: &mut HashMap<String, Entry>,
-    total_bytes: &mut usize,
-    key: String,
-) {
-    order.retain(|existing| existing != &key);
-    order.push_back(key);
-    while order.len() > CAP || (order.len() > 1 && *total_bytes > MAX_BYTES) {
-        let Some(old) = order.pop_front() else {
-            break;
+fn default_disk_cache() -> Option<&'static DiskArtCache> {
+    if cfg!(test) || rune::is_headless() {
+        return None;
+    }
+    static CACHE: OnceLock<Option<DiskArtCache>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| disk_cache_dir().map(|dir| DiskArtCache::new(dir, DISK_CACHE_MAX_BYTES)))
+        .as_ref()
+}
+
+fn read_cached_image_file(path: &Path) -> Option<Vec<u8>> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let len = meta.len();
+    if len == 0 || len > MAX_IMAGE_BYTES {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let mut buf = Vec::with_capacity(len as usize);
+    file.take(MAX_IMAGE_BYTES + 1).read_to_end(&mut buf).ok()?;
+    if buf.is_empty() || (buf.len() as u64) > MAX_IMAGE_BYTES {
+        return None;
+    }
+    // Lazily bump mtime on older cache hits (> 1 hour) to keep LRU recency accurate without
+    // incurring an extra write syscall on every frame/visit.
+    if let Ok(modified) = meta.modified()
+        && SystemTime::now()
+            .duration_since(modified)
+            .is_ok_and(|age| age >= Duration::from_secs(3600))
+        && let Ok(w) = OpenOptions::new().write(true).open(path)
+    {
+        let _ = w.set_modified(SystemTime::now());
+    }
+    Some(buf)
+}
+
+fn create_private_cache_temp(dir: &Path) -> io::Result<(PathBuf, File)> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    for _ in 0..32 {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".art.{pid}.{seq}.tmp"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate unique artwork cache temp file",
+    ))
+}
+
+fn write_cached_image_atomic(dir: &Path, dest: &Path, bytes: &[u8]) -> io::Result<()> {
+    crate::account::ensure_private_dir(dir)?;
+    let (tmp, mut file) = create_private_cache_temp(dir)?;
+    let res = (|| -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(bytes)?;
+        drop(file);
+        fs::rename(&tmp, dest)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
+}
+
+fn prune_disk_cache_dir(dir: &Path, max_bytes: u64) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut total = 0u64;
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
         };
-        if let Some(removed) = map.remove(&old) {
-            *total_bytes = total_bytes.saturating_sub(removed.bytes());
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.ends_with(".tmp") {
+            if let Ok(modified) = meta.modified()
+                && now
+                    .duration_since(modified)
+                    .is_ok_and(|age| age >= Duration::from_secs(600))
+            {
+                let _ = fs::remove_file(&path);
+            }
+            continue;
+        }
+        if !name_str.ends_with(".img") {
+            continue;
+        }
+        let len = meta.len();
+        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        total = total.saturating_add(len);
+        files.push((path, len, mtime));
+    }
+    if total <= max_bytes {
+        return;
+    }
+    // Evict oldest `.img` entries down to ~87.5% watermark so pruning stays infrequent.
+    let target = max_bytes.saturating_mul(7) / 8;
+    files.sort_unstable_by_key(|(_, _, mtime)| *mtime);
+    for (path, len, _) in files {
+        if total <= target {
+            break;
+        }
+        if fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
+}
+
+struct DiskWriteJob {
+    dir: PathBuf,
+    dest: PathBuf,
+    max_bytes: u64,
+    bytes: Vec<u8>,
+}
+
+#[derive(Default)]
+struct DiskWriterState {
+    queue: VecDeque<DiskWriteJob>,
+    worker_running: bool,
+}
+
+struct DiskCacheWriter {
+    state: Mutex<DiskWriterState>,
+    cond: Condvar,
+}
+
+fn disk_cache_writer() -> &'static Arc<DiskCacheWriter> {
+    static WRITER: OnceLock<Arc<DiskCacheWriter>> = OnceLock::new();
+    WRITER.get_or_init(|| {
+        Arc::new(DiskCacheWriter {
+            state: Mutex::new(DiskWriterState::default()),
+            cond: Condvar::new(),
+        })
+    })
+}
+
+impl DiskCacheWriter {
+    fn enqueue(self: &Arc<Self>, job: DiskWriteJob) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.queue.len() >= MAX_QUEUED_DISK_WRITES {
+            s.queue.pop_front();
+        }
+        s.queue.push_back(job);
+        if !s.worker_running {
+            let writer = Arc::clone(self);
+            if std::thread::Builder::new()
+                .name("lyra-art-disk".into())
+                .spawn(move || disk_writer_loop(writer))
+                .is_ok()
+            {
+                s.worker_running = true;
+            }
+        }
+        self.cond.notify_one();
+    }
+}
+
+fn disk_writer_loop(writer: Arc<DiskCacheWriter>) {
+    let mut writes_since_prune = 0usize;
+    let mut bytes_since_prune = 0u64;
+    let mut s = writer.state.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if let Some(job) = s.queue.pop_front() {
+            drop(s);
+            let len = job.bytes.len() as u64;
+            if write_cached_image_atomic(&job.dir, &job.dest, &job.bytes).is_ok() {
+                writes_since_prune += 1;
+                bytes_since_prune = bytes_since_prune.saturating_add(len);
+                if writes_since_prune >= 64 || bytes_since_prune >= 16 * 1024 * 1024 {
+                    prune_disk_cache_dir(&job.dir, job.max_bytes);
+                    writes_since_prune = 0;
+                    bytes_since_prune = 0;
+                }
+            }
+            s = writer.state.lock().unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
+        let (next_s, wait) = writer
+            .cond
+            .wait_timeout(s, WORKER_IDLE_EXIT)
+            .unwrap_or_else(|e| e.into_inner());
+        s = next_s;
+        if wait.timed_out() && s.queue.is_empty() {
+            s.worker_running = false;
+            return;
+        }
+    }
+}
+
+struct DiskReloadJob {
+    pixels: Pixels,
+    path: PathBuf,
+    side: u32,
+}
+
+#[derive(Default)]
+struct DiskReloadState {
+    queue: VecDeque<DiskReloadJob>,
+    workers: usize,
+    idle: usize,
+}
+
+struct DiskReloadPool {
+    state: Mutex<DiskReloadState>,
+    cond: Condvar,
+}
+
+fn disk_reload_pool() -> &'static Arc<DiskReloadPool> {
+    static POOL: OnceLock<Arc<DiskReloadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        Arc::new(DiskReloadPool {
+            state: Mutex::new(DiskReloadState::default()),
+            cond: Condvar::new(),
+        })
+    })
+}
+
+fn schedule_disk_reload(pixels: &Pixels, path: &Path, side: u32) {
+    if !path.is_file() {
+        return;
+    }
+    let pool = disk_reload_pool();
+    let mut s = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+    if s.queue.len() >= MAX_QUEUED_DISK_RELOADS {
+        return;
+    }
+    let _ = pixels.take_reload_requested();
+    s.queue.push_back(DiskReloadJob {
+        pixels: pixels.clone(),
+        path: path.to_path_buf(),
+        side,
+    });
+    if s.workers < MAX_DISK_RELOAD_WORKERS && s.idle < s.queue.len() {
+        let p = Arc::clone(pool);
+        if std::thread::Builder::new()
+            .name("lyra-art-reload".into())
+            .spawn(move || disk_reload_loop(p))
+            .is_ok()
+        {
+            s.workers += 1;
+        }
+    }
+    pool.cond.notify_one();
+}
+
+fn disk_reload_loop(pool: Arc<DiskReloadPool>) {
+    let mut s = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if let Some(job) = s.queue.pop_front() {
+            drop(s);
+            if let Some(bytes) = read_cached_image_file(&job.path)
+                && let Ok(rgba) = rune::image::raster_rgba_cover(
+                    &bytes,
+                    job.side,
+                    rune::image::ImageLimits::default(),
+                )
+            {
+                job.pixels.set_gpu_only(job.side, job.side, rgba);
+            }
+            s = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
+        s.idle += 1;
+        let (next_s, wait) = pool
+            .cond
+            .wait_timeout(s, WORKER_IDLE_EXIT)
+            .unwrap_or_else(|e| e.into_inner());
+        s = next_s;
+        s.idle = s.idle.saturating_sub(1);
+        if wait.timed_out() && s.queue.is_empty() {
+            s.workers = s.workers.saturating_sub(1);
+            return;
         }
     }
 }
@@ -395,7 +962,7 @@ pub struct EnqueueOutcome {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct FetchKey {
     template: String,
-    large: bool,
+    tier: SizeTier,
 }
 
 type DoneCallback = Box<dyn FnOnce(String, u32, Option<Decoded>) + Send>;
@@ -534,28 +1101,33 @@ impl ArtLoader {
         be: Option<Backend>,
         on_done: impl FnOnce(String, u32, Option<Decoded>) + Send + 'static,
     ) -> EnqueueOutcome {
-        let large = req.px >= LARGE;
+        let tier = tier_for(req.px);
+        let large = tier == SizeTier::Large;
         let key = FetchKey {
             template: req.template.clone(),
-            large,
+            tier,
         };
         let mut evicted = Vec::new();
         let mut dropped_jobs: Vec<QueuedJob> = Vec::new();
         let accepted = {
             let mut s = self.pool.lock();
-            if s.closed
-                || s.in_flight.contains(&key)
-                || (!large
-                    && (s.in_flight.contains(&FetchKey {
+            let superseded = |pool_state: &PoolState| -> bool {
+                let higher_tiers: &[SizeTier] = match tier {
+                    SizeTier::Thumb => &[SizeTier::Small, SizeTier::Large],
+                    SizeTier::Small => &[SizeTier::Large],
+                    SizeTier::Large => &[],
+                };
+                higher_tiers.iter().any(|&hi| {
+                    let hi_key = FetchKey {
                         template: req.template.clone(),
-                        large: true,
-                    }) || s.queued.contains(&FetchKey {
-                        template: req.template.clone(),
-                        large: true,
-                    })))
-            {
-                // Pool closing, key already in-flight, or a `LARGE` fetch for the same template
-                // is already queued/running (which satisfies both sizes once decoded).
+                        tier: hi,
+                    };
+                    pool_state.in_flight.contains(&hi_key) || pool_state.queued.contains(&hi_key)
+                })
+            };
+            if s.closed || s.in_flight.contains(&key) || superseded(&s) {
+                // Pool closing, key already in-flight, or a higher-resolution fetch for the same
+                // template is already queued/running (which satisfies lower tiers once decoded).
                 false
             } else if s.queued.contains(&key) {
                 let queue = if large { &mut s.high } else { &mut s.normal };
@@ -566,15 +1138,21 @@ impl ArtLoader {
                 }
                 false
             } else {
-                // If a `LARGE` request arrives while its `SMALL` counterpart is still waiting in
-                // the queue, drop the redundant `SMALL` job so only the `LARGE` cover downloads.
-                if large {
-                    let small_key = FetchKey {
+                // If a higher-tier request arrives while any lower-tier counterpart is still
+                // waiting in `normal`, drop the redundant lower-tier job(s) so only the larger
+                // cover downloads.
+                let lower_tiers: &[SizeTier] = match tier {
+                    SizeTier::Large => &[SizeTier::Small, SizeTier::Thumb],
+                    SizeTier::Small => &[SizeTier::Thumb],
+                    SizeTier::Thumb => &[],
+                };
+                for &lo in lower_tiers {
+                    let lo_key = FetchKey {
                         template: req.template.clone(),
-                        large: false,
+                        tier: lo,
                     };
-                    if s.queued.remove(&small_key)
-                        && let Some(pos) = s.normal.iter().position(|j| j.key == small_key)
+                    if s.queued.remove(&lo_key)
+                        && let Some(pos) = s.normal.iter().position(|j| j.key == lo_key)
                         && let Some(old) = s.normal.remove(pos)
                     {
                         evicted.push((old.req.template.clone(), old.req.px));
@@ -800,9 +1378,9 @@ fn worker_loop(pool: Arc<ArtPool>) {
     }
 }
 
-/// Worker side: local download store first, then remote HTTP unless `offline_mode` is on.
-/// Uses the shared pooled [`artwork_agent`] for real HTTP fetches (and `be.catalog.image` in mock
-/// mode so synthetic covers stay in-memory).
+/// Worker side: local download store first, then bounded persistent disk cache (`~/.cache/lyra/art/`),
+/// then remote HTTP unless `offline_mode` is on. Uses the shared pooled [`artwork_agent`] for real
+/// HTTP fetches (and `be.catalog.image` in mock mode so synthetic covers stay in-memory).
 pub fn fetch(
     be: &Backend,
     template: &str,
@@ -811,20 +1389,59 @@ pub fn fetch(
     check_downloads: bool,
     offline_mode: bool,
 ) -> Option<Decoded> {
-    fetch_with(
-        |tpl| local_artwork_bytes(be, tpl, check_downloads),
-        |remote| {
-            if be.mock {
-                be.catalog.image(remote).ok()
-            } else {
-                fetch_http_bytes(artwork_agent(), remote, is_safe_https_url)
-            }
-        },
+    fetch_inner(
+        be,
         template,
         url,
         side,
+        check_downloads,
         offline_mode,
+        side >= LARGE,
     )
+}
+
+fn fetch_inner(
+    be: &Backend,
+    template: &str,
+    url: &str,
+    side: u32,
+    check_downloads: bool,
+    offline_mode: bool,
+    compute_palette: bool,
+) -> Option<Decoded> {
+    if be.mock {
+        return fetch_with_palette(
+            |_| None,
+            |remote| be.catalog.image(remote).ok(),
+            template,
+            url,
+            side,
+            offline_mode,
+            compute_palette,
+        );
+    }
+    if let Some(bytes) = local_artwork_bytes(be, template, check_downloads)
+        && let Some(decoded) = decode_with_options(&bytes, side, compute_palette, None)
+    {
+        return Some(decoded);
+    }
+    let disk = default_disk_cache();
+    if let Some(cache) = disk
+        && let Some((bytes, path)) = cache.read_with_path(template, side)
+        && let Some(decoded) = decode_with_options(&bytes, side, compute_palette, Some(path))
+    {
+        return Some(decoded);
+    }
+    if offline_mode {
+        return None;
+    }
+    let bytes = fetch_http_bytes(artwork_agent(), url, is_safe_https_url)?;
+    let reload_path = disk.map(|c| c.entry_path(template, side));
+    let decoded = decode_with_options(&bytes, side, compute_palette, reload_path)?;
+    if let Some(cache) = disk {
+        cache.enqueue_write(template, side, bytes);
+    }
+    Some(decoded)
 }
 
 pub(crate) fn fetch_with(
@@ -835,8 +1452,28 @@ pub(crate) fn fetch_with(
     side: u32,
     offline_only: bool,
 ) -> Option<Decoded> {
+    fetch_with_palette(
+        local_bytes,
+        remote_bytes,
+        template,
+        url,
+        side,
+        offline_only,
+        side >= LARGE,
+    )
+}
+
+fn fetch_with_palette(
+    local_bytes: impl FnOnce(&str) -> Option<Vec<u8>>,
+    remote_bytes: impl FnOnce(&str) -> Option<Vec<u8>>,
+    template: &str,
+    url: &str,
+    side: u32,
+    offline_only: bool,
+    compute_palette: bool,
+) -> Option<Decoded> {
     if let Some(bytes) = local_bytes(template)
-        && let Some(decoded) = decode(&bytes, side)
+        && let Some(decoded) = decode_with_options(&bytes, side, compute_palette, None)
     {
         return Some(decoded);
     }
@@ -844,17 +1481,30 @@ pub(crate) fn fetch_with(
         return None;
     }
     let bytes = remote_bytes(url)?;
-    decode(&bytes, side)
+    decode_with_options(&bytes, side, compute_palette, None)
 }
 
-fn decode(bytes: &[u8], side: u32) -> Option<Decoded> {
+fn decode_with_options(
+    bytes: &[u8],
+    side: u32,
+    compute_palette: bool,
+    reload_path: Option<PathBuf>,
+) -> Option<Decoded> {
     let rgba =
         rune::image::raster_rgba_cover(bytes, side, rune::image::ImageLimits::default()).ok()?;
-    let palette = dominant(&rgba);
+    let byte_len = rgba.len();
+    let palette = compute_palette.then(|| dominant(&rgba));
+    let px = Pixels::new();
+    px.set_gpu_only(side, side, rgba);
+    if let Some(cache_path) = reload_path {
+        px.on_reload(move |pixels| {
+            schedule_disk_reload(pixels, &cache_path, side);
+        });
+    }
     Some(Decoded {
-        side,
-        rgba,
+        px,
         palette,
+        bytes: byte_len,
     })
 }
 
@@ -916,12 +1566,16 @@ pub fn dominant(rgba: &[u8]) -> Palette {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, VecDeque};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::Duration;
 
-    use super::{ArtCache, CAP, Decoded, Entry, LARGE, SMALL, Slot, remember};
+    use lyra_core::Artwork;
+    use rune::Pixels;
+
+    use super::{
+        ArtCache, ArtDeliveryQueue, CAP, Decoded, DiskArtCache, LARGE, SMALL, Slot, THUMB, art_side,
+    };
     use crate::theme::Palette;
 
     #[test]
@@ -947,57 +1601,47 @@ mod tests {
 
     #[test]
     fn finishing_the_same_url_twice_does_not_drop_it_early() {
-        let mut map = HashMap::new();
-        let mut order = VecDeque::new();
-        let mut bytes = 0;
-        let missing = || Entry {
-            small: Slot::Missing,
-            large: Slot::Empty,
-        };
-        remember(
-            &mut order,
-            &mut map,
-            &mut bytes,
-            "https://example.test/a.jpg".into(),
-        );
-        map.insert("https://example.test/a.jpg".into(), missing());
-        remember(
-            &mut order,
-            &mut map,
-            &mut bytes,
-            "https://example.test/a.jpg".into(),
-        );
-        assert_eq!(
-            order
-                .iter()
-                .filter(|url| url.as_str() == "https://example.test/a.jpg")
-                .count(),
-            1
-        );
+        let mut cache = ArtCache::default();
+        let url_a = "https://example.test/a.jpg";
+        cache.finish(url_a.into(), SMALL, None);
+        cache.finish(url_a.into(), SMALL, None);
+        assert_eq!(cache.lru_entries, 1);
         for i in 0..CAP - 1 {
             let url = format!("https://example.test/{i}.jpg");
-            map.insert(url.clone(), missing());
-            remember(&mut order, &mut map, &mut bytes, url);
+            cache.finish(url, SMALL, None);
         }
         assert!(
-            map.contains_key("https://example.test/a.jpg"),
+            cache.map.contains_key(url_a),
             "the refreshed url should survive until it is actually the oldest"
+        );
+        cache.finish("https://example.test/overflow.jpg".into(), SMALL, None);
+        assert!(
+            !cache.map.contains_key(url_a),
+            "once CAP newer items arrive, the oldest url should evict"
         );
     }
 
     fn dummy(side: u32) -> Option<Decoded> {
+        let rgba = vec![255u8; (side as usize) * (side as usize) * 4];
+        let bytes = rgba.len();
+        let large = side >= LARGE;
+        let px = Pixels::new();
+        px.set_gpu_only(side, side, rgba);
         Some(Decoded {
-            side,
-            rgba: vec![255; (side * side * 4) as usize],
-            palette: Palette::default(),
+            px,
+            palette: large.then(Palette::default),
+            bytes,
         })
     }
 
     #[test]
     fn byte_budget_evicts_oldest_large_covers_before_entry_cap() {
         let mut cache = ArtCache::default();
-        // Each 600×600 cover is 1.44 MiB; 40 covers exceed the 48 MiB budget well below CAP=96.
-        for i in 0..40 {
+        // Each 600×600 cover is ~1.37 MiB; ~117 covers exceed the 160 MiB
+        // budget well below CAP=512.
+        let count = super::MAX_BYTES / ((LARGE as usize) * (LARGE as usize) * 4) + 12;
+        assert!(count < CAP);
+        for i in 0..count {
             let tpl = format!("https://example.test/large-{i}/{{w}}x{{h}}.jpg");
             assert!(cache.claim(&tpl, LARGE));
             cache.finish(tpl, LARGE, dummy(LARGE));
@@ -1008,11 +1652,135 @@ mod tests {
                 .map
                 .contains_key("https://example.test/large-0/{w}x{h}.jpg")
         );
+        let last = format!("https://example.test/large-{}/{{w}}x{{h}}.jpg", count - 1);
+        assert!(cache.map.contains_key(&last));
+    }
+
+    #[test]
+    fn a_larger_cover_replaces_the_smaller_ones() {
+        assert_eq!(art_side(22.0), THUMB);
+        assert_eq!(art_side(44.0), THUMB);
+        assert_eq!(art_side(48.0), THUMB);
+        assert_eq!(art_side(160.0), SMALL);
+        assert_eq!(art_side(220.0), LARGE);
+        assert_eq!(art_side(320.0), LARGE);
+
+        let mut cache = ArtCache::default();
+        let tpl = "https://example.test/tiers/{w}x{h}.jpg";
+        let art = Artwork {
+            url_template: tpl.into(),
+            bg_color: Some("112233".into()),
+            ..Artwork::default()
+        };
+
+        // 1. THUMB finishes: skips dominant() so palette() falls back to hints.
+        assert!(cache.claim(tpl, THUMB));
+        cache.finish(tpl.into(), THUMB, dummy(THUMB));
+        assert!(cache.get(Some(&art)).is_some());
+        assert_eq!(cache.palette(Some(&art)), Palette::from_artwork(Some(&art)));
+        assert!(!cache.claim(tpl, THUMB));
+
+        // 2. SMALL upgrade releases THUMB slot and satisfies THUMB claims.
+        assert!(cache.claim(tpl, SMALL));
+        cache.finish(tpl.into(), SMALL, dummy(SMALL));
+        assert!(matches!(cache.map[tpl].thumb, Slot::Empty));
+        assert!(matches!(cache.map[tpl].small, Slot::Ready(_)));
+        assert!(!cache.claim(tpl, THUMB));
+
+        // 3. LARGE upgrade releases SMALL slot.
+        assert!(cache.claim(tpl, LARGE));
+        cache.finish(tpl.into(), LARGE, dummy(LARGE));
+        assert!(matches!(cache.map[tpl].small, Slot::Empty));
+        assert!(matches!(cache.map[tpl].large, Slot::Ready(_)));
+        assert!(!cache.claim(tpl, THUMB));
+        assert!(!cache.claim(tpl, SMALL));
+    }
+
+    #[test]
+    fn delivery_queue_and_finish_batch_coalesce_completions() {
+        let queue = ArtDeliveryQueue::default();
+        assert!(queue.push("tpl-0".into(), THUMB, dummy(8)));
+        for i in 1..8 {
+            assert!(
+                !queue.push(format!("tpl-{i}"), THUMB, dummy(8)),
+                "subsequent pushes before drain must coalesce into one wake"
+            );
+        }
+        let batch = queue.drain();
+        assert_eq!(batch.len(), 8);
+        assert!(queue.drain().is_empty());
+        // After drain, the next push re-arms the wakeup latch.
+        assert!(queue.push("tpl-next".into(), SMALL, dummy(8)));
+        assert_eq!(queue.drain().len(), 1);
+
+        let mut cache = ArtCache::default();
+        let applied = cache.finish_batch(batch);
+        assert_eq!(applied, 8);
+        assert!(cache.map.contains_key("tpl-0"));
+        assert!(cache.map.contains_key("tpl-7"));
+    }
+
+    #[test]
+    fn disk_art_cache_writes_reads_sanitizes_sha256_and_evicts_lru_over_cap() {
+        let root = tempfile::tempdir().unwrap();
+        let cache_dir = root.path().join("art");
+        let png = test_png_1x1([120, 40, 200]);
+        let item_len = png.len() as u64;
+        // Cap allows 2 images; writing a 3rd evicts the oldest down to the target watermark.
+        let cache = DiskArtCache::new(cache_dir.clone(), item_len * 2);
+
+        let p1 = cache
+            .write_sync("https://example.test/one/{w}x{h}.jpg?token=x", THUMB, &png)
+            .unwrap();
+        let file_name = p1.file_name().unwrap().to_str().unwrap();
+        assert!(file_name.ends_with(&format!("_{THUMB}.img")));
+        assert_eq!(file_name.len(), 64 + 1 + 3 + 4);
+        assert!(!file_name.contains('/') && !file_name.contains('?'));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(&cache_dir).unwrap().permissions().mode() & 0o777;
+            let file_mode = std::fs::metadata(&p1).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
+
+        let (read_back, read_path) = cache
+            .read_with_path("https://example.test/one/{w}x{h}.jpg?token=x", THUMB)
+            .expect("disk cache hit");
+        assert_eq!(read_back, png);
+        assert_eq!(read_path, p1);
+
+        // Give p1 and p2 deterministic older mtimes so eviction order (p1 < p2 < p3) never flakes
+        // on coarse filesystem clocks.
+        let t1 = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let f1 = std::fs::OpenOptions::new().write(true).open(&p1).unwrap();
+        let _ = f1.set_modified(t1);
+        drop(f1);
+
+        let p2 = cache
+            .write_sync("https://example.test/two/{w}x{h}.jpg", THUMB, &png)
+            .unwrap();
+        let t2 = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_100);
+        let f2 = std::fs::OpenOptions::new().write(true).open(&p2).unwrap();
+        let _ = f2.set_modified(t2);
+        drop(f2);
+
+        let p3 = cache
+            .write_sync("https://example.test/three/{w}x{h}.jpg", THUMB, &png)
+            .unwrap();
+
         assert!(
-            cache
-                .map
-                .contains_key("https://example.test/large-39/{w}x{h}.jpg")
+            !p1.exists(),
+            "oldest cached image should be evicted over cap"
         );
+        assert!(p3.exists(), "most recent image must remain cached");
+        // No lingering `.tmp` files left behind.
+        for entry in std::fs::read_dir(&cache_dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(!name.ends_with(".tmp"), "unexpected temp file: {name}");
+        }
     }
 
     #[test]
@@ -1096,7 +1864,7 @@ mod tests {
             true,
         )
         .expect("local PNG decodes");
-        assert_eq!(decoded.side, 16);
+        assert_eq!(decoded.px.size(), (16, 16));
 
         // 2. Missing local artwork in Offline Mode skips HTTP cleanly.
         let offline_miss = super::fetch_with(
@@ -1122,7 +1890,7 @@ mod tests {
             false,
         )
         .expect("remote fallback decodes");
-        assert_eq!(remote_hit.side, 16);
+        assert_eq!(remote_hit.px.size(), (16, 16));
 
         // 4. Clearing missing slots lets offline misses retry once back online.
         let mut cache = ArtCache::default();

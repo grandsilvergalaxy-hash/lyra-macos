@@ -854,11 +854,7 @@ pub fn artwork_surface(
         };
         let loader = art.filter(|a| !a.url_template.is_empty()).map(|art| {
             let art = art.clone();
-            let px = if w.max(h) >= 220.0 {
-                crate::art::LARGE
-            } else {
-                crate::art::SMALL
-            };
+            let px = crate::art::art_side(w.max(h));
             pin_fill(el().key(format!("load-{px}-{}", art.url_template))).on_visible(
                 move |s: &mut Lyra, visible, _| {
                     if visible {

@@ -6,12 +6,16 @@ use std::{
     io::{self, BufWriter, Write},
     path::PathBuf,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use lyra_core::{Album, Artist, Item, Playlist, Shelf, Track};
 use serde::{Serialize, de::DeserializeOwned};
 
-use super::{Load, Lyra};
+use super::{LibTab, Load, Lyra, Page};
+
+/// Time between refreshing one library tab and the next after launch.
+const REFRESH_STEP: Duration = Duration::from_millis(400);
 
 #[derive(Default)]
 pub(super) struct Loaded {
@@ -200,14 +204,62 @@ impl Lyra {
         self.load_home();
         if self.settings.creds.signed_in() {
             self.load_library_playlists();
-            self.load_library_artists();
-            self.load_library_albums();
-            self.load_library_songs();
-            self.load_recent();
-            self.load_made_for_you();
+            self.refresh_library_tabs();
         }
         self.startup.force_refresh = false;
         self.ensure_page(&self.page.clone());
+    }
+
+    /// Refreshes the library tab on screen at once and the others one after another, so they do
+    /// not hold up the page the user is looking at.
+    fn refresh_library_tabs(&mut self) {
+        let mut tabs = [
+            LibTab::Recent,
+            LibTab::Albums,
+            LibTab::Artists,
+            LibTab::Songs,
+            LibTab::MadeForYou,
+        ];
+        let on_screen = |tab: &LibTab| match &self.page {
+            Page::Library(open) => open == tab,
+            Page::SmartPlaylist(_) => *tab == LibTab::Songs,
+            _ => false,
+        };
+        tabs.sort_by_key(|tab| !on_screen(tab));
+        let first_waits = !on_screen(&tabs[0]);
+        let handle = self.handle.clone().filter(|_| !self.sync);
+        let epoch = self.catalog_gen;
+        for (i, tab) in tabs.into_iter().enumerate() {
+            let step = i as u32 + u32::from(first_waits);
+            let later = handle.clone().filter(|_| step > 0);
+            let scheduled = later.is_some_and(|handle| {
+                rune::task::spawn_after("startup refresh", REFRESH_STEP * step, move || {
+                    handle.update_if(move |s, _| {
+                        if s.catalog_gen == epoch {
+                            let before = std::mem::replace(&mut s.startup.force_refresh, true);
+                            s.refresh_library_tab(tab);
+                            s.startup.force_refresh = before;
+                        }
+                        false
+                    });
+                })
+                .is_ok()
+            });
+            if !scheduled {
+                self.refresh_library_tab(tab);
+            }
+        }
+    }
+
+    fn refresh_library_tab(&mut self, tab: LibTab) {
+        match tab {
+            LibTab::Recent => self.load_recent(),
+            LibTab::Albums => self.load_library_albums(),
+            LibTab::Artists => self.load_library_artists(),
+            LibTab::Songs => self.load_library_songs(),
+            LibTab::MadeForYou => self.load_made_for_you(),
+            LibTab::Playlists | LibTab::Downloaded => {}
+        }
     }
 
     pub(super) fn prefetch_startup_art(&mut self) {
