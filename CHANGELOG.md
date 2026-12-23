@@ -5,7 +5,7 @@ All notable changes to Lyra are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.6.4] - 2026-12-23
 
 ### Changed
 - The heart no longer offers to undo a favourite, because Apple only lets its own Music apps do that. Lyra tells you when Apple refuses a new favourite.
