@@ -208,10 +208,18 @@ impl Lyra {
                 .or_else(next_line_wake);
             return (Some(fill), wake.filter(|_| playing));
         }
-        let wake = if playing && pos < l.end_ms as f64 {
-            Some(Duration::ZERO)
-        } else {
-            next_line_wake()
+        // Between words nothing moves, so sleep until the next one.
+        let sung = l
+            .words
+            .iter()
+            .any(|w| (w.start_ms as f64..w.end_ms as f64).contains(&pos));
+        let wake = match next {
+            _ if !playing => None,
+            _ if sung => Some(Duration::ZERO),
+            Some(w) => Some(Duration::from_millis(
+                (w.start_ms as f64 - pos).ceil().clamp(0.0, 1000.0) as u64,
+            )),
+            None => next_line_wake(),
         };
         (Some(pos), wake)
     }
@@ -407,6 +415,39 @@ mod tests {
         let (fill, wake) = app.lyric_fill(4100.0, true);
         assert!(fill.unwrap() > 4100.0);
         assert!(wake.unwrap() > Duration::ZERO);
+    }
+
+    #[test]
+    fn word_animation_rests_between_words() {
+        let mut app = player();
+        app.play_tracks(vec![song("a", 180_000)], Start::Track(0));
+        app.panel = Panel::Lyrics;
+        let word = |text: &str, start_ms, end_ms| lyra_core::LyricWord {
+            text: text.into(),
+            start_ms,
+            end_ms,
+            ..Default::default()
+        };
+        let line = lyra_core::LyricLine {
+            start_ms: 1_000,
+            end_ms: 3_000,
+            text: "One two".into(),
+            agent: None,
+            words: vec![word("One ", 1_000, 1_400), word("two", 2_000, 2_600)],
+        };
+        app.lyrics.insert(
+            "a".into(),
+            Load::Ready(Lyrics {
+                synced: true,
+                lines: vec![line],
+            }),
+        );
+        app.lyric_line = Some(0);
+        let wake = |pos| app.lyric_fill(pos, true).1;
+        assert_eq!(wake(1_200.0), Some(Duration::ZERO));
+        assert_eq!(wake(1_400.0), Some(Duration::from_millis(600)));
+        assert_eq!(wake(2_000.0), Some(Duration::ZERO));
+        assert_eq!(wake(2_700.0), None, "the last word is lit");
     }
 
     #[test]

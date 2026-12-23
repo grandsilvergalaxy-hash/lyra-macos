@@ -185,13 +185,19 @@ pub fn menu_popover(
     t: Theme,
     on_dismiss: fn(&mut Lyra),
 ) -> El {
+    // Menus of the player bar have no room below it, and grow upwards.
+    let side = if anchor.starts_with("bar-") {
+        Side::Top
+    } else {
+        Side::Bottom
+    };
     anchored_popover(
         inner,
         key,
         title,
         10.0,
         anchor,
-        Side::Bottom,
+        side,
         Align::End,
         4.0,
         None,

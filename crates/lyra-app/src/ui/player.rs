@@ -1897,6 +1897,7 @@ fn queue_row(
 // ── Full-screen Now Playing + Lyrics ─────────────────────────────────────────
 
 /// Slow Ken Burns on the blurred artwork. Holds still when paused or under Reduce Motion.
+/// Two points a second, so 24 steps a second are too small to see.
 static FS_ART_DRIFT: [Beat; 3] = [
     Beat::new(0.0),
     Beat::new(22.0).translate(-36.0, 22.0).scale(1.06),
@@ -1953,16 +1954,20 @@ fn fullscreen_backdrop(s: &Lyra, w: f32, h: f32, reduced: bool) -> El {
                 .transition(Transition::opacity())
                 .transition_motion(theme::WASH, theme::WASH);
             if let Some(a) = art {
-                let mut art_bg = el()
+                let art_bg = el()
                     .key("fs-art-blur")
                     .absolute(-w * 0.18, -h * 0.18)
                     .size(w * 1.36, h * 1.36)
-                    .pixels_fit(&a.px, SurfaceFit::Fill)
-                    .blur(72.0)
                     .opacity(0.72);
+                let mut art_bg = match &a.blurred {
+                    Some(blurred) => art_bg.pixels_fit(blurred, SurfaceFit::Fill),
+                    // A smaller cover, until the large one arrives.
+                    None => art_bg.pixels_fit(&a.px, SurfaceFit::Fill).blur(72.0),
+                };
                 if !reduced && playing {
-                    art_bg = art_bg
-                        .looping(LoopSpec::sequence(Sequence::new(&FS_ART_DRIFT).repeating()));
+                    art_bg = art_bg.looping(
+                        LoopSpec::sequence(Sequence::new(&FS_ART_DRIFT).repeating()).fps(24.0),
+                    );
                 }
                 wash = wash.child(art_bg);
             }

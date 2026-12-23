@@ -77,6 +77,8 @@ fn tier_for(px: u32) -> SizeTier {
 
 pub struct Art {
     pub px: Pixels,
+    /// `px` blurred, for the background of full-screen Now Playing. Only `LARGE` covers have it.
+    pub blurred: Option<Pixels>,
     pub palette: Palette,
     palette_computed: bool,
     bytes: usize,
@@ -85,6 +87,7 @@ pub struct Art {
 /// A decoded image built on a worker thread with GPU-only `Pixels` already populated.
 pub struct Decoded {
     px: Pixels,
+    blurred: Option<Pixels>,
     palette: Option<Palette>,
     bytes: usize,
 }
@@ -309,6 +312,7 @@ impl ArtCache {
             };
             Slot::Ready(Box::new(Art {
                 px: d.px,
+                blurred: d.blurred,
                 palette,
                 palette_computed,
                 bytes: d.bytes,
@@ -1494,6 +1498,10 @@ fn decode_with_options(
         rune::image::raster_rgba_cover(bytes, side, rune::image::ImageLimits::default()).ok()?;
     let byte_len = rgba.len();
     let palette = compute_palette.then(|| dominant(&rgba));
+    let blurred = (side >= LARGE).then(|| {
+        let n = BLUR_SIDE as u32;
+        Pixels::from_rgba(n, n, blur(&rgba, side as usize))
+    });
     let px = Pixels::new();
     px.set_gpu_only(side, side, rgba);
     if let Some(cache_path) = reload_path {
@@ -1503,9 +1511,74 @@ fn decode_with_options(
     }
     Some(Decoded {
         px,
+        blurred,
         palette,
-        bytes: byte_len,
+        bytes: byte_len
+            + if side >= LARGE {
+                BLUR_SIDE * BLUR_SIDE * 4
+            } else {
+                0
+            },
     })
+}
+
+/// Side of a blurred cover. Nothing finer survives the blur, so the GPU can stretch it.
+const BLUR_SIDE: usize = 128;
+
+/// The `side`-square `rgba` shrunk to [`BLUR_SIDE`] and blurred. Across a full-screen window it
+/// looks like the cover under a live `.blur(72.0)`, which the GPU would redo on every frame.
+fn blur(rgba: &[u8], side: usize) -> Vec<u8> {
+    const N: usize = BLUR_SIDE;
+    const SIGMA: f32 = 2.2;
+    const REACH: usize = 8;
+    let weights: [f32; REACH + 1] =
+        std::array::from_fn(|d| (-((d * d) as f32) / (2.0 * SIGMA * SIGMA)).exp());
+    let total = weights[0] + 2.0 * weights[1..].iter().sum::<f32>();
+
+    let mut small = vec![[0.0f32; 3]; N * N];
+    for (i, cell) in small.iter_mut().enumerate() {
+        let span = |at: usize| at * side / N..((at + 1) * side / N).max(at * side / N + 1);
+        let mut count = 0.0;
+        for y in span(i / N) {
+            for x in span(i % N) {
+                let at = (y * side + x) * 4;
+                for c in 0..3 {
+                    cell[c] += f32::from(rgba[at + c]);
+                }
+                count += 1.0;
+            }
+        }
+        *cell = cell.map(|sum| sum / count);
+    }
+    // One pass along each axis. Edge cells repeat past the edge.
+    for stride in [1, N] {
+        let src = small.clone();
+        for (i, cell) in small.iter_mut().enumerate() {
+            let at = i / stride % N;
+            let line = i - at * stride;
+            let mut sum = [0.0; 3];
+            for (d, weight) in weights.iter().enumerate() {
+                let near = [at.saturating_sub(d), (at + d).min(N - 1)];
+                for &k in &near[usize::from(d == 0)..] {
+                    for c in 0..3 {
+                        sum[c] += src[line + k * stride][c] * weight;
+                    }
+                }
+            }
+            *cell = sum.map(|v| v / total);
+        }
+    }
+    small
+        .iter()
+        .flat_map(|c| {
+            [
+                c[0].round() as u8,
+                c[1].round() as u8,
+                c[2].round() as u8,
+                255,
+            ]
+        })
+        .collect()
 }
 
 /// Dominant colours: the mean colour (background) and the strongest hue bucket weighted by
@@ -1629,6 +1702,7 @@ mod tests {
         px.set_gpu_only(side, side, rgba);
         Some(Decoded {
             px,
+            blurred: None,
             palette: large.then(Palette::default),
             bytes,
         })
@@ -2645,6 +2719,27 @@ mod tests {
             )
             .as_deref(),
             Some("https://other.example.test/x.jpg")
+        );
+    }
+
+    #[test]
+    fn blurred_covers_are_smooth_and_keep_their_colours_in_place() {
+        // Red on the left, blue on the right.
+        let side = LARGE as usize;
+        let rgba: Vec<u8> = (0..side * side)
+            .flat_map(|i| match i % side < side / 2 {
+                true => [200, 0, 0, 255],
+                false => [0, 0, 200, 255],
+            })
+            .collect();
+        let out = super::blur(&rgba, side);
+        assert_eq!(out.len(), super::BLUR_SIDE * super::BLUR_SIDE * 4);
+        let row: Vec<&[u8]> = out[..super::BLUR_SIDE * 4].chunks(4).collect();
+        assert_eq!(row[0], [200, 0, 0, 255]);
+        assert_eq!(row[super::BLUR_SIDE - 1], [0, 0, 200, 255]);
+        assert!(
+            row.windows(2).all(|p| p[0][0].abs_diff(p[1][0]) <= 40),
+            "no edge is left"
         );
     }
 }
