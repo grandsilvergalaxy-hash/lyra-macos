@@ -159,6 +159,8 @@ pub enum PendingPlay {
     Station {
         id: Option<String>,
     },
+    /// Songs `lyra` in a terminal asked for by ID, still being looked up.
+    Remote(u64),
 }
 
 /// Severity / styling category of a transient toast notification.
@@ -462,7 +464,6 @@ pub struct Lyra {
     pub favorites: HashSet<String>,
     /// How many times each song's favourite mark was toggled. A failed request only
     /// reverts the mark when it is still the latest toggle.
-    favorite_gen: HashMap<String, u64>,
     /// Resources added this session (`album:id`, `song:id`, …). Combined with
     /// each model's `in_library` flag, which comes from `include=library`.
     pub library_added: HashSet<String>,
@@ -753,7 +754,6 @@ impl Lyra {
             status_failures: 0,
             lossless_upgrade_pending: false,
             favorites: HashSet::new(),
-            favorite_gen: HashMap::new(),
             library_added: HashSet::new(),
             library_epoch: 0,
             toast: None,
@@ -1213,7 +1213,10 @@ impl Lyra {
         if let Some(session) = self.queue.station_mut() {
             session.loading = false;
         }
-        if matches!(self.pending_play, Some(PendingPlay::Station { .. })) {
+        if matches!(
+            self.pending_play,
+            Some(PendingPlay::Station { .. } | PendingPlay::Remote(_))
+        ) {
             self.pending_play = None;
         }
         self.export_busy = false;

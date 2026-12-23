@@ -4,15 +4,10 @@ use crate::{API_BASE, AppleMusic, encode_segment};
 
 impl AppleMusic {
     /// Adds a catalog song to the signed-in user's favorites.
-    /// Apple documents no unfavorite call on this resource, so `favorite: false` errors.
-    pub fn set_favorite_song(&self, catalog_id: &str, favorite: bool) -> lyra_core::Result<()> {
+    /// Apple documents no call to remove one.
+    pub fn add_favorite_song(&self, catalog_id: &str) -> lyra_core::Result<()> {
         let url = favorite_song_url(catalog_id)?;
         self.require_user()?;
-        if !favorite {
-            return Err(lyra_core::Error::Other(
-                "unfavorite is not in the public Apple Music favorites API".into(),
-            ));
-        }
         self.post_api(&url, None)?;
         Ok(())
     }
@@ -59,10 +54,10 @@ mod tests {
     }
 
     #[test]
-    fn set_favorite_does_not_call_the_network_when_signed_out_or_unfavoriting() {
+    fn add_favorite_does_not_call_the_network_when_signed_out() {
         let signed_out = AppleMusic::new(Credentials::default());
         assert!(matches!(
-            signed_out.set_favorite_song("907242702", true),
+            signed_out.add_favorite_song("907242702"),
             Err(lyra_core::Error::Unauthorized)
         ));
 
@@ -71,13 +66,8 @@ mod tests {
             media_user_token: "user-token".into(),
             storefront: "us".into(),
         });
-        let err = signed_in.set_favorite_song("907242702", false).unwrap_err();
-        assert!(
-            err.to_string().contains("unfavorite"),
-            "unexpected error: {err}"
-        );
         assert!(matches!(
-            signed_in.set_favorite_song("  ", true),
+            signed_in.add_favorite_song("  "),
             Err(lyra_core::Error::NotFound)
         ));
     }
@@ -90,7 +80,7 @@ mod tests {
             Err(lyra_core::Error::NotFound)
         ));
         assert!(matches!(
-            client.set_favorite_song("i.Uploaded", true),
+            client.add_favorite_song("i.Uploaded"),
             Err(lyra_core::Error::NotFound)
         ));
         assert!(matches!(

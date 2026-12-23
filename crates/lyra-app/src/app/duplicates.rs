@@ -453,7 +453,7 @@ impl Lyra {
                 self.lib_view_cache.get_mut().clear();
             }
         } else if self.lib_songs.ready().is_some() && !self.offline_mode {
-            self.library_epoch = self.library_epoch.wrapping_add(1);
+            self.library_changed();
             self.startup.force_refresh = true;
             self.load_library_songs();
             self.startup.force_refresh = false;
@@ -538,7 +538,7 @@ impl Lyra {
 
         // Reload library playlists cleanly (session_playlists keeps the new item visible
         // even if Apple's library endpoint has not indexed it yet).
-        self.library_epoch = self.library_epoch.wrapping_add(1);
+        self.library_changed();
         self.startup.force_refresh = true;
         self.load_library_playlists();
         self.startup.force_refresh = false;

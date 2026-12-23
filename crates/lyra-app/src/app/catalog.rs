@@ -265,11 +265,14 @@ impl Lyra {
         self.can_favorite(track) && self.favorites.contains(id)
     }
 
-    /// Flips the favourite mark immediately, then syncs `POST /v1/me/favorites` off the
-    /// UI thread. A failed call (including unfavorite, which the public API does not
-    /// document) puts the mark back.
-    pub fn toggle_favorite(&mut self, track: &Track) {
+    /// Marks the song as a favourite at once, then tells Apple (`POST /v1/me/favorites`). Apple
+    /// offers no way to take that back.
+    pub fn favorite(&mut self, track: &Track) {
         if !self.can_favorite(track) {
+            return;
+        }
+        if self.is_favorite(track) {
+            self.show_info_toast("Only Apple's own Music apps can undo a favourite.");
             return;
         }
         if self.offline_mode {
@@ -277,56 +280,24 @@ impl Lyra {
             return;
         }
         let id = track.id.trim().to_owned();
-        let favorite = !self.favorites.contains(&id);
-        let epoch = {
-            let n = self.favorite_gen.entry(id.clone()).or_default();
-            *n = n.wrapping_add(1);
-            *n
-        };
-        self.note_favorite(&id, favorite);
-        self.recommender.note_favorite(track, favorite);
+        self.favorites.insert(id.clone());
+        self.recommender.note_favorite(track, true);
         self.persist_recommender();
-        if !self.sync && self.handle.is_none() {
-            self.note_favorite(&id, !favorite);
-            log::warn!("could not sync favourite: no ui handle");
-            return;
-        }
         self.spawn(
             "favorite",
             {
                 let id = id.clone();
-                move |be| match be.set_favorite_song(&id, favorite) {
-                    Ok(()) => Ok(()),
-                    Err(err) => Err(err.to_string()),
-                }
+                move |be| be.add_favorite_song(&id)
             },
-            move |s, result| s.finish_favorite(&id, epoch, favorite, result),
+            move |s, result| {
+                let Err(err) = result else { return true };
+                s.note_session_error(&err);
+                log::warn!("could not sync favourite: {err}");
+                s.favorites.remove(&id);
+                s.show_error_toast(format!("Could not add the favourite: {err}"));
+                true
+            },
         );
-    }
-
-    fn finish_favorite(
-        &mut self,
-        id: &str,
-        epoch: u64,
-        favorite: bool,
-        result: Result<(), String>,
-    ) -> bool {
-        if let Err(err) = result {
-            self.note_session_text(&err);
-            log::warn!("could not sync favourite: {err}");
-            if self.favorite_gen.get(id).copied() == Some(epoch) {
-                self.note_favorite(id, !favorite);
-            }
-        }
-        true
-    }
-
-    fn note_favorite(&mut self, id: &str, favorite: bool) {
-        if favorite {
-            self.favorites.insert(id.to_string());
-        } else {
-            self.favorites.remove(id);
-        }
     }
 
     pub fn track_in_library(&self, track: &Track) -> bool {
@@ -617,8 +588,21 @@ impl Lyra {
         }
     }
 
-    fn refresh_library_lists(&mut self, kind: LibraryAdd) {
+    /// The library changed, so lists asked for before are out of date and get dropped when they
+    /// arrive. Those that were still loading start over.
+    pub(super) fn library_changed(&mut self) {
         self.library_epoch = self.library_epoch.wrapping_add(1);
+        startup::reset_loading(&mut self.recent);
+        startup::reset_loading(&mut self.lib_albums);
+        startup::reset_loading(&mut self.lib_songs);
+        startup::reset_loading(&mut self.lib_playlists);
+        if matches!(self.page, Page::Library(_) | Page::SmartPlaylist(_)) {
+            self.ensure_page(&self.page.clone());
+        }
+    }
+
+    fn refresh_library_lists(&mut self, kind: LibraryAdd) {
+        self.library_changed();
         self.recent = Load::Idle;
         self.load_recent();
         match kind {
@@ -1889,7 +1873,7 @@ mod tests {
     }
 
     #[test]
-    fn toggle_favorite_reverts_when_the_cloud_call_fails() {
+    fn a_favorite_apple_refuses_is_taken_back_and_reported() {
         let mut lyra = player();
         let track = Track {
             id: "907242702".into(),
@@ -1897,12 +1881,17 @@ mod tests {
             ..Track::default()
         };
         assert!(!lyra.is_favorite(&track));
-        lyra.toggle_favorite(&track);
+        lyra.favorite(&track);
         assert!(
             !lyra.is_favorite(&track),
             "a failed favorites call must put the mark back"
         );
-        lyra.toggle_favorite(&Track::default());
+        assert!(lyra.toast.take().is_some());
+        lyra.favorites.insert(track.id.clone());
+        lyra.favorite(&track);
+        assert!(lyra.is_favorite(&track) && lyra.toast.is_some());
+        lyra.favorites.clear();
+        lyra.favorite(&Track::default());
         assert!(lyra.favorites.is_empty());
     }
 
@@ -1917,9 +1906,8 @@ mod tests {
         };
         app.favorites.insert(track.id.clone());
         assert!(!app.is_favorite(&track));
-        app.toggle_favorite(&track);
+        app.favorite(&track);
         assert!(app.favorites.contains(&track.id));
-        assert!(app.favorite_gen.is_empty());
 
         let target = MenuTarget::Track {
             track: Box::new(track.clone()),
@@ -2165,18 +2153,6 @@ mod tests {
             }),
         ));
         assert!(!app.albums.contains_key("a"));
-    }
-
-    #[test]
-    fn an_older_favourite_failure_does_not_undo_a_later_toggle() {
-        let mut app = player();
-        let track = song("1", 1_000);
-        app.favorite_gen.insert("1".into(), 2);
-        app.favorites.insert("1".into());
-        app.finish_favorite("1", 1, true, Err("offline".into()));
-        assert!(app.is_favorite(&track));
-        app.finish_favorite("1", 2, true, Err("offline".into()));
-        assert!(!app.is_favorite(&track));
     }
 
     #[test]
@@ -2545,6 +2521,21 @@ mod tests {
         // Navigating away resets expanded_shelf automatically.
         app.go(Page::Home);
         assert_eq!(app.expanded_shelf, None);
+    }
+
+    #[test]
+    fn a_library_change_restarts_the_lists_still_loading() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.defer_spawns = true;
+        app.go(Page::Library(LibTab::Songs));
+        assert!(matches!(app.lib_songs, Load::Loading));
+        app.go(Page::Home);
+        app.refresh_library_lists(LibraryAdd::Playlist);
+        app.go(Page::Library(LibTab::Songs));
+        while !app.deferred_spawns.is_empty() {
+            app.deferred_spawns.remove(0)(&mut app);
+        }
+        assert!(app.lib_songs.ready().is_some(), "Songs never loaded");
     }
 
     #[test]

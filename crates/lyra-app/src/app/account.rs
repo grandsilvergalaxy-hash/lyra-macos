@@ -700,6 +700,12 @@ impl Lyra {
     pub fn sign_out(&mut self) {
         // A sign-out must not be undone by the next lossless status.
         self.clear_library_session(None);
+        self.stop_playback();
+        self.queue.clear();
+        self.now = None;
+        self.quality = None;
+        self.progress = Default::default();
+        self.sync_mpris();
         self.settings.restore_since = None;
         self.settings.lossless_seen = false;
         self.lossless_upgrade_pending = false;
@@ -839,7 +845,6 @@ impl Lyra {
             self.load_lyrics(&id);
         }
         self.favorites.clear();
-        self.favorite_gen.clear();
         self.library_added.clear();
         self.popular_track_ids.clear();
         self.popular_track_keys.clear();
@@ -1567,7 +1572,10 @@ mod tests {
             ..Default::default()
         }];
         app.last_hidden_duplicates = Some(vec!["1".into()]);
+        app.play_album("album-0", crate::queue::Start::Play);
+        assert!(!app.queue.upcoming(1).is_empty());
         app.sign_out();
+        assert!(app.now.is_none() && app.queue.upcoming(1).is_empty());
         assert!(app.last_hidden_duplicates.is_none());
         let shown = app.lib_playlists.ready().unwrap();
         assert!(shown.iter().all(|p| p.id != "p.mine"));

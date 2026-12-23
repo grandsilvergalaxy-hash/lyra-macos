@@ -889,14 +889,14 @@ fn bar_favorite_btn_sized(s: &Lyra, tr: &Track, side: f32, icon_size: f32, t: Th
         side,
         side,
         side / 2.0,
-        if fav { "Undo Favourite" } else { "Favourite" },
+        if fav { "Favourited" } else { "Favourite" },
     )
     .checked(fav)
     .hover(t.glass.hover)
     .press(t.press)
     .press_scale(0.90)
     .motion(theme::SNAP)
-    .on_press(move |s: &mut Lyra| s.toggle_favorite(&track))
+    .on_press(move |s: &mut Lyra| s.favorite(&track))
     .child(ic(
         if fav { &HEART_FILLED } else { &HEART_OUTLINE },
         icon_size,
@@ -2917,13 +2917,13 @@ mod tests {
         let idle = fav_btn(&rt).expect("bar-favorite mounted for catalog track");
         assert_eq!(idle.label.as_deref(), Some("Favourite"));
 
-        // Clicking invokes `toggle_favorite` (in mock mode the cloud call errors and reverts,
-        // while positive recommender signal confirms the click reached `toggle_favorite`).
+        // Clicking invokes `favorite` (in mock mode the cloud call errors and reverts,
+        // while positive recommender signal confirms the click reached `favorite`).
         rt.click("bar-favorite");
         rt.frame(0.1);
         assert!(
             rt.state.recommender.artist_affinity_score("Jaze") > 0.0,
-            "clicking bar-favorite should invoke toggle_favorite"
+            "clicking bar-favorite should invoke favorite"
         );
 
         // When favourited, the heart reflects active state & label.
@@ -2932,7 +2932,7 @@ mod tests {
         });
         rt.frame(0.1);
         let active = fav_btn(&rt).expect("bar-favorite mounted when favourited");
-        assert_eq!(active.label.as_deref(), Some("Undo Favourite"));
+        assert_eq!(active.label.as_deref(), Some("Favourited"));
 
         // Library-only uploads (i.*) cannot be favourited via the catalog API.
         rt.update(|s, _| {

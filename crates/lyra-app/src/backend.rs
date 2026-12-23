@@ -104,16 +104,14 @@ impl Backend {
         self.catalog.add_to_library(kind, id)
     }
 
-    /// Adds a catalog song to the signed-in user's favorites. Blocking.
-    ///
-    /// Unfavorite is not in the public favorites API, so `favorite: false` fails
-    /// and the UI should revert. Mock builds have no Apple client.
-    pub fn set_favorite_song(&self, catalog_id: &str, favorite: bool) -> lyra_core::Result<()> {
+    /// Adds a catalog song to the signed-in user's favorites. Blocking. Mock builds have no
+    /// Apple client.
+    pub fn add_favorite_song(&self, catalog_id: &str) -> lyra_core::Result<()> {
         #[cfg(feature = "real")]
         if let Some(apple) = &self.apple {
-            return apple.set_favorite_song(catalog_id, favorite);
+            return apple.add_favorite_song(catalog_id);
         }
-        let _ = (catalog_id, favorite);
+        let _ = catalog_id;
         Err(lyra_core::Error::Other(
             "apple music favorites unavailable".into(),
         ))

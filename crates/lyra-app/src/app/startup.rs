@@ -165,7 +165,7 @@ pub(super) fn begin<T>(load: &mut Load<T>, force: bool) -> bool {
     true
 }
 
-fn reset_loading<T>(load: &mut Load<T>) {
+pub(super) fn reset_loading<T>(load: &mut Load<T>) {
     if matches!(load, Load::Loading) {
         *load = Load::Idle;
     }

@@ -83,7 +83,7 @@ fn fav_item(s: &Lyra, track: &Track) -> Line {
     item_if(
         "fav",
         if s.is_favorite(track) {
-            "Undo Favourite"
+            "Favourited"
         } else {
             "Favourite"
         },
@@ -387,7 +387,7 @@ pub fn run(s: &mut Lyra, tx: &mut Tx, target: &MenuTarget, id: &str) {
         }
         ("fav", MenuTarget::Player) => {
             if let Some(tr) = s.now.clone() {
-                s.toggle_favorite(&tr);
+                s.favorite(&tr);
             }
         }
         ("album", MenuTarget::Player) => {
@@ -406,7 +406,7 @@ pub fn run(s: &mut Lyra, tx: &mut Tx, target: &MenuTarget, id: &str) {
         ("shuffle", MenuTarget::Album(a)) => s.play_album(a, Start::Shuffle),
         ("play", MenuTarget::Playlist(p)) => s.play_playlist(p, Start::Play),
         ("shuffle", MenuTarget::Playlist(p)) => s.play_playlist(p, Start::Shuffle),
-        ("fav", MenuTarget::Track { track, .. }) => s.toggle_favorite(track),
+        ("fav", MenuTarget::Track { track, .. }) => s.favorite(track),
         ("add-lib", MenuTarget::Track { track, .. }) => s.add_track_to_library(track),
         ("add-lib", MenuTarget::Album(id)) => s.add_album_to_library(id),
         ("add-lib", MenuTarget::Playlist(id)) => s.add_playlist_to_library(id),

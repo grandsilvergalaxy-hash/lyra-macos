@@ -239,7 +239,7 @@ impl Lyra {
                 Some(Load::Ready(playlist)) => Some((playlist.tracks.clone(), *start)),
                 _ => None,
             },
-            Some(PendingPlay::Station { .. }) | None => return,
+            Some(PendingPlay::Station { .. } | PendingPlay::Remote(_)) | None => return,
         };
         self.pending_play = None;
         if let Some((tracks, start)) = ready {
@@ -1127,6 +1127,7 @@ impl Lyra {
 
     fn apply_seamless_track(&mut self, st: &PlayerStatus, prev: Option<Track>, mut track: Track) {
         self.last_transition_seq = Some(st.transition_seq);
+        self.reopened_at = None;
         self.last_prefetched_ids.clear();
         if let Some(prev_track) = prev {
             let listened_ms = prev_track
@@ -1878,6 +1879,41 @@ mod tests {
         app.toggle_play();
         assert_eq!(app.status.state, PlayerState::Playing);
         assert_eq!(app.status.position, Duration::from_secs(91));
+    }
+
+    #[test]
+    fn a_song_reached_without_a_gap_gets_its_own_second_chance() {
+        let mut app = player();
+        app.autoplay = false;
+        app.play_tracks(
+            vec![song("a", 180_000), song("b", 180_000)],
+            Start::Track(0),
+        );
+        let poll = |state, id: &str, seq, ms| PlayerStatus {
+            track_id: Some(id.into()),
+            transition_seq: seq,
+            ..polled(state, ms)
+        };
+        app.on_status(app.play_seq, Ok(poll(PlayerState::Playing, "a", 0, 90_000)));
+        app.on_status(app.play_seq, Ok(poll(PlayerState::Error, "a", 0, 90_000)));
+        app.on_status(app.play_seq, Ok(poll(PlayerState::Playing, "a", 0, 91_000)));
+        app.on_status(app.play_seq, Ok(poll(PlayerState::Playing, "b", 1, 1_000)));
+        assert_eq!(app.now.as_ref().unwrap().id, "b");
+        app.on_status(app.play_seq, Ok(poll(PlayerState::Error, "b", 1, 40_000)));
+        assert_eq!(app.status.state, PlayerState::Playing);
+        assert_eq!(app.status.position, Duration::from_secs(40));
+    }
+
+    #[test]
+    fn stop_also_cancels_songs_a_remote_is_waiting_for() {
+        let mut app = player();
+        app.defer_spawns = true;
+        app.play_tracks_from_control(vec!["170000000000".into()], 0);
+        app.stop_playback();
+        for done in std::mem::take(&mut app.deferred_spawns) {
+            done(&mut app);
+        }
+        assert!(app.now.is_none(), "music started after Stop");
     }
 
     #[test]

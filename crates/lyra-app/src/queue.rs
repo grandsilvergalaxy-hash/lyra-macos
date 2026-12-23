@@ -91,6 +91,12 @@ impl Queue {
         }
     }
 
+    /// Empties the queue. Shuffle and repeat stay as they are.
+    pub fn clear(&mut self) {
+        self.station = None;
+        self.replace_tracks(Vec::new(), None);
+    }
+
     pub fn clear_upcoming(&mut self) {
         self.order.truncate(self.pos.map_or(0, |p| p + 1));
         self.manual_end = 0;

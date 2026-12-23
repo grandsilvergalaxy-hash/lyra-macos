@@ -760,7 +760,7 @@ impl Lyra {
                             list.insert(0, created);
                             s.playlist_order_cache.get_mut().clear();
                         }
-                        s.library_epoch = s.library_epoch.wrapping_add(1);
+                        s.library_changed();
                         s.startup.force_refresh = true;
                         s.load_library_playlists();
                         s.startup.force_refresh = false;

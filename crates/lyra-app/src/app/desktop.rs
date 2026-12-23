@@ -5,7 +5,7 @@ use std::time::Duration;
 use lyra_core::Track;
 use rune::{AppHandle, Tx, WindowHandle};
 
-use super::{Lyra, Panel, WindowFrame};
+use super::{Lyra, Panel, PendingPlay, WindowFrame};
 use crate::notify::{format_window_title, notice_for, should_notify, window_title_matches};
 use crate::tray::TrayController;
 use crate::ui::mini::MiniStyle;
@@ -100,6 +100,17 @@ impl Lyra {
         None
     }
 
+    /// Marks songs being looked up as what plays next. A newer choice or Stop replaces the mark.
+    fn await_remote(&mut self) -> u64 {
+        self.station_seq = self.station_seq.wrapping_add(1);
+        self.pending_play = Some(PendingPlay::Remote(self.station_seq));
+        self.station_seq
+    }
+
+    fn is_awaiting(&self, request: u64) -> bool {
+        matches!(self.pending_play, Some(PendingPlay::Remote(n)) if n == request)
+    }
+
     fn play_track_from_control(&mut self, id: String) {
         let id = id.trim().to_string();
         if id.is_empty() {
@@ -113,14 +124,15 @@ impl Lyra {
             self.show_info_toast("Turn off Offline Mode to play uncached songs.");
             return;
         }
-        let epoch = self.catalog_gen;
+        let request = self.await_remote();
         self.spawn(
             "control-play-track",
             move |be| be.catalog.song(&id),
             move |s, res| {
-                if epoch != s.catalog_gen {
+                if !s.is_awaiting(request) {
                     return false;
                 }
+                s.pending_play = None;
                 match res {
                     Ok(track) => {
                         s.play_tracks(vec![track], crate::queue::Start::Track(0));
@@ -136,7 +148,7 @@ impl Lyra {
         );
     }
 
-    fn play_tracks_from_control(&mut self, track_ids: Vec<String>, start: usize) {
+    pub(super) fn play_tracks_from_control(&mut self, track_ids: Vec<String>, start: usize) {
         let mut entries: Vec<(String, Option<Track>)> = Vec::with_capacity(track_ids.len());
         let mut mapped_start: Option<usize> = None;
         for (idx, raw) in track_ids.into_iter().enumerate() {
@@ -177,7 +189,7 @@ impl Lyra {
             }
             return;
         }
-        let epoch = self.catalog_gen;
+        let request = self.await_remote();
         self.spawn(
             "control-play-tracks",
             move |be| {
@@ -202,9 +214,10 @@ impl Lyra {
                 (tracks, resolved_start.unwrap_or(0), first_err)
             },
             move |s, (tracks, resolved_start, first_err)| {
-                if epoch != s.catalog_gen {
+                if !s.is_awaiting(request) {
                     return false;
                 }
+                s.pending_play = None;
                 if tracks.is_empty() {
                     let msg = first_err.unwrap_or_else(|| "Could not resolve tracks.".into());
                     log::warn!("control PlayTracks failed: {msg}");

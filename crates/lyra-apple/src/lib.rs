@@ -3716,7 +3716,7 @@ mod network_and_cache_tests {
             |c: &AppleMusic| c.add_to_library(lyra_core::LibraryAdd::Song, "123"),
             |c: &AppleMusic| c.create_library_playlist("Test", None, &[]).map(|_| ()),
             |c: &AppleMusic| c.station_tracks("ra.1", 0).map(|_| ()),
-            |c: &AppleMusic| c.set_favorite_song("123", true),
+            |c: &AppleMusic| c.add_favorite_song("123"),
         ] {
             let client = test_client(&server.base, "us");
             assert!(matches!(

@@ -25,7 +25,7 @@ fn cache_key(query: &str) -> String {
 }
 
 type LibraryIndexKey = (u64, usize, usize, usize, usize, usize, usize, usize, usize);
-type LibraryQueryKey = (String, LibraryIndexKey, u64, usize, usize, u64, usize);
+type LibraryQueryKey = (String, LibraryIndexKey, u64, usize, usize, usize);
 
 #[derive(Default)]
 pub(super) struct SearchEvalCache {
@@ -111,14 +111,12 @@ impl Lyra {
     }
 
     fn library_query_key(&self, query: &str, index_key: LibraryIndexKey) -> LibraryQueryKey {
-        let fav_gen_sum: u64 = self.favorite_gen.values().copied().sum();
         (
             cache_key(query),
             index_key,
             self.smart_playlist_seq,
             self.smart_playlists.len(),
             self.favorites.len(),
-            fav_gen_sum,
             self.recommender.recent_plays().len(),
         )
     }
