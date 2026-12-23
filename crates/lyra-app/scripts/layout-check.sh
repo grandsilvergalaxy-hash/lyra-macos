@@ -359,7 +359,7 @@ def check_one(job):
 
     # 7. Docked sidebar vs content inset + sidebar vs inspector spacing
     inspector = next(
-        (e for e in elems if e.get("key", "").startswith("inspector-") and not is_hidden(e)),
+        (e for e in elems if e.get("key") == "inspector" and not is_hidden(e)),
         None,
     )
     if not sidebar_hidden and not sidebar_is_overlay and scroll_body:

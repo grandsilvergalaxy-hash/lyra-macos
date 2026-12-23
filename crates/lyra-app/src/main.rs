@@ -183,6 +183,7 @@ fn setup(s: &mut Lyra, waker: rune::Waker) {
 }
 
 fn poll(s: &mut Lyra, t: f64, tx: &mut Tx) -> bool {
+    let shown = s.shown();
     let mut changed = std::mem::take(&mut s.dirty);
     if !s.custom_fonts_loaded && !s.sync && !s.be.mock {
         s.load_custom_fonts(tx, false);
@@ -195,6 +196,7 @@ fn poll(s: &mut Lyra, t: f64, tx: &mut Tx) -> bool {
     changed |= s.tick_updates(tx);
     s.tick_prefs(t, tx);
     s.sync_desktop(tx);
+    s.animate_since(shown, tx);
     changed
 }
 

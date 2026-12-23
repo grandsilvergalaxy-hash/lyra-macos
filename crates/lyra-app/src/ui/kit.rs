@@ -10,14 +10,15 @@ use lyra_core::{
 };
 use rune::tok::TextStyle;
 use rune::{
-    Align, BackdropBlur, Beat, Color, Cursor, El, Icon, IntoTextStr, LoopSpec, ScrollSpec,
-    Sequence, Shadow, Side, SurfaceFit, TextEdit, Transition, Tx, col, el, icon, row, text,
-    text_input,
+    Align, BackdropBlur, Beat, Color, Cursor, Curve, Easing, El, Icon, IntoTextStr, LoopSpec,
+    ScrollSpec, Sequence, Shadow, Side, SurfaceFit, TextEdit, Transition, Tx, Vec2, col, el, icon,
+    row, text, text_input,
 };
 
 use crate::app::{Lyra, Page};
 use crate::icons;
 use crate::queue::Start;
+pub use crate::theme::color_bits;
 use crate::theme::{self, Theme};
 
 pub trait ChildOpt {
@@ -31,10 +32,6 @@ impl ChildOpt for El {
             None => self,
         }
     }
-}
-
-pub fn color_bits(c: Color) -> [u32; 4] {
-    [c.r.to_bits(), c.g.to_bits(), c.b.to_bits(), c.a.to_bits()]
 }
 
 pub fn pin_fill(e: El) -> El {
@@ -127,6 +124,25 @@ pub fn glass_btn(key: &str, i: &'static Icon, title: &str, t: Theme) -> El {
     glass(btn, 17.0, Tint::Button, t)
 }
 
+/// A popover grows out of the corner nearest its button and sinks back into it.
+fn popover_transition(side: Side, align: Align) -> Transition {
+    const TRAVEL: f32 = 4.0;
+    let along = match align {
+        Align::Start => 0.0,
+        Align::Center => 0.5,
+        Align::End => 1.0,
+    };
+    let (origin, x, y) = match side {
+        Side::Bottom => (Vec2::new(along, 0.0), 0.0, -TRAVEL),
+        Side::Top => (Vec2::new(along, 1.0), 0.0, TRAVEL),
+        Side::Right => (Vec2::new(0.0, along), -TRAVEL, 0.0),
+        Side::Left => (Vec2::new(1.0, along), TRAVEL, 0.0),
+    };
+    Transition::scale_anchor(0.94, origin)
+        .combined(Transition::offset(x, y))
+        .combined(Transition::opacity())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn anchored_popover(
     inner: El,
@@ -151,8 +167,12 @@ pub fn anchored_popover(
     {
         panel = panel.fill(t.glass.bar.alpha((t.glass.bar.a + boost).min(max_a)));
     }
+    let (fade_in, fade_out) = theme::quick_fade();
     panel
         .anchored(anchor, side, align, gap)
+        .transition(popover_transition(side, align))
+        .transition_motion(theme::POPOVER_IN, theme::POPOVER_OUT)
+        .transition_opacity_motion(fade_in, fade_out)
         .modal(true, on_dismiss)
         .on_escape(move |s: &mut Lyra, _| on_dismiss(s))
 }
@@ -535,6 +555,23 @@ pub fn search_box(
         .child_opt(clear_btn)
 }
 
+/// Where a toast sits. The toast rises into it and leaves with it.
+pub fn toast_slot(slot: El, toast: El) -> El {
+    let rise = || Transition::offset(0.0, 10.0).combined(Transition::opacity());
+    let (fade_in, fade_out) = theme::quick_fade();
+    slot.key("toast-slot")
+        .center()
+        .transition(Transition::asymmetric(Transition::identity(), rise()))
+        .transition_motion(theme::GLIDE, theme::GLIDE_EXIT)
+        .transition_opacity_motion(fade_in, fade_out)
+        .child(
+            toast
+                .transition(rise())
+                .transition_motion(theme::GLIDE, theme::GLIDE_EXIT)
+                .transition_opacity_motion(fade_in, fade_out),
+        )
+}
+
 pub fn toast_capsule(
     title: &str,
     kind: crate::app::ToastKind,
@@ -814,7 +851,8 @@ pub fn equalizer(key: &str, playing: bool, c: Color) -> El {
     for (k, beats, rest) in BARS {
         let bar = el().key(k).w(2.6).h(12.0).radius(1.3).fill(c);
         r = r.child(if playing {
-            bar.looping(LoopSpec::sequence(Sequence::new(beats).repeating()))
+            // The bars are tiny: half the frames look the same and leave the window still between.
+            bar.looping(LoopSpec::sequence(Sequence::new(beats).repeating()).fps(30.0))
         } else {
             bar.offset(0.0, rest)
         });
@@ -873,6 +911,47 @@ pub fn artwork_surface(
     } else {
         content
     }
+}
+
+/// [`artwork_surface`] for a place that shows one song after another. The new cover takes its
+/// place at once and the old one fades off it, so nothing behind shows through.
+#[allow(clippy::too_many_arguments)]
+pub fn crossfade_artwork_surface(
+    s: &Lyra,
+    art: Option<&Artwork>,
+    w: f32,
+    h: f32,
+    radius: f32,
+    bordered: bool,
+    t: Theme,
+) -> El {
+    let cover = art.zip(s.art.get(art)).map(|(art, a)| {
+        pin_fill(el().key(format!("cover-{}", art.url_template)))
+            .radius(radius)
+            .clip_rounded(radius)
+            .pixels_fit(&a.px, SurfaceFit::Fill)
+            .a11y_hidden()
+            .transition(Transition::opacity())
+            .transition_motion(
+                Curve::tween(0.24, Easing::EASE_OUT),
+                Curve::tween(0.30, Easing::EASE_IN_OUT),
+            )
+    });
+    artwork_surface(s, art, w, h, radius, false, t)
+        .child_opt(cover)
+        .child_opt(bordered.then(|| artwork_border(radius, t).key("rim")))
+}
+
+/// The selection behind the active segment of a segmented control, to add before its label. It
+/// slides over from the segment that had it. `id` must be unique in the window.
+pub fn sliding_pill(id: &str, radius: f32) -> El {
+    pin_fill(el().key("pill"))
+        .radius(radius)
+        .continuous_corners()
+        .matched(id)
+        .matched_in_place()
+        .matched_motion(theme::TAB_SLIDE)
+        .a11y_hidden()
 }
 
 /// The hairline drawn over a cover's edge.
@@ -1202,9 +1281,11 @@ pub fn horizontal_strip(key: &str, strip: El, fade: f32) -> El {
 }
 
 pub fn rise(e: El, i: usize) -> El {
+    // Later rows arrive with the seventh, so a long page is never still arriving.
+    const LAST_STEP: usize = 6;
     e.transition(Transition::offset(0.0, 10.0).combined(Transition::opacity()))
         .transition_motion(theme::GLIDE, rune::Spring::new(0.18, 0.0))
-        .enter_delay(0.02 + 0.03 * i as f32)
+        .enter_delay(0.02 + 0.03 * i.min(LAST_STEP) as f32)
 }
 
 pub fn surface_card(key: &str, t: Theme) -> El {
@@ -1332,15 +1413,28 @@ pub fn modal_sheet(
     if !t.glass.solid {
         sheet = sheet.fill(t.glass.bar.alpha((t.glass.bar.a + 0.08).min(0.96)));
     }
+    let (fade_in, fade_out) = theme::quick_fade();
     let sheet = sheet
-        .transition(Transition::scale(0.96).combined(Transition::opacity()))
-        .transition_motion(theme::SNAP, rune::Spring::new(0.18, 0.0))
+        .transition(
+            Transition::scale(0.96)
+                .combined(Transition::offset(0.0, 10.0))
+                .combined(Transition::opacity()),
+        )
+        .transition_motion(theme::SHEET_IN, theme::GLIDE_EXIT)
+        .transition_opacity_motion(fade_in, fade_out)
         .modal(true, on_dismiss)
         .on_escape(move |s: &mut Lyra, _| on_dismiss(s));
     let scrim = pin_fill(el().key(scrim_key))
         .fill(Color::BLACK.alpha(if t.dark { 0.46 } else { 0.22 }))
         .a11y_hidden();
+    // The scrim and the sheet enter on their own. Both are removed with the overlay, so it is the
+    // overlay that fades out.
     pin_fill(el().key(overlay_key))
+        .transition(Transition::asymmetric(
+            Transition::identity(),
+            Transition::opacity(),
+        ))
+        .transition_opacity_motion(fade_in, fade_out)
         .child(scrim)
         .child(pin_fill(el()).center().child(sheet))
 }

@@ -74,10 +74,12 @@ pub fn page(
 }
 
 fn keyed(s: &Lyra, e: El) -> El {
+    let (fade_in, fade_out) = theme::page_fade();
     pin_fill(el().key(format!("page-{}", s.page.key())))
         .motion(theme::GLIDE)
         .transition(Transition::offset(0.0, 8.0).combined(Transition::opacity()))
-        .transition_motion(theme::GLIDE, rune::Spring::new(0.16, 0.0))
+        .transition_motion(theme::GLIDE, theme::GLIDE_EXIT)
+        .transition_opacity_motion(fade_in, fade_out)
         .child(e)
 }
 
@@ -351,7 +353,7 @@ fn search_scope_toggle(scope: SearchScope, t: Theme) -> El {
     };
     let seg = |key: &'static str, target: SearchScope| {
         let active = scope == target;
-        let mut btn = row()
+        row()
             .key(key)
             .h(seg_h)
             .px(12.0)
@@ -367,6 +369,11 @@ fn search_scope_toggle(scope: SearchScope, t: Theme) -> El {
             .press(t.press)
             .motion(theme::SNAP)
             .on_press(move |s: &mut Lyra| s.set_search_scope(target))
+            .child_opt(active.then(|| {
+                kit::sliding_pill("search-scope-pill", kit::TOOLBAR_SEG_R)
+                    .fill(active_fill)
+                    .shadow(0.5, 2.0, t.shadow_soft)
+            }))
             .child(kit::label(
                 target.label(),
                 if active {
@@ -375,11 +382,7 @@ fn search_scope_toggle(scope: SearchScope, t: Theme) -> El {
                     theme::SMALL
                 },
                 if active { t.text } else { t.text2 },
-            ));
-        if active {
-            btn = btn.fill(active_fill).shadow(0.5, 2.0, t.shadow_soft);
-        }
-        btn
+            ))
     };
     row()
         .key("search-scope")

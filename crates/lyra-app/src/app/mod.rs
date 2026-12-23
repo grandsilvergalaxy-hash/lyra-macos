@@ -177,6 +177,14 @@ pub enum ToastAction {
     UndoHideDuplicates,
 }
 
+/// What [`Lyra::shown`] saw before a change.
+#[derive(Debug)]
+pub struct Shown {
+    song: Option<String>,
+    /// A message is told apart by when it ends.
+    toast: Option<f64>,
+}
+
 /// A short notice, shown until `until` (a [`Lyra::clock`] time).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Toast {
@@ -377,6 +385,7 @@ pub struct Lyra {
     pub transition_mode: TransitionMode,
     pub loudness_norm: LoudnessSettings,
     pub sing_along: SingAlongSettings,
+    pub vocals_live: crate::ui::lyrics_options::VocalsLive,
     /// Last configured crossfade duration (retained when switching temporarily to Gapless/AutoMix).
     pub crossfade_secs: f32,
     /// Last configured album-preservation flag for Crossfade mode.
@@ -698,6 +707,7 @@ impl Lyra {
             transition_mode,
             loudness_norm,
             sing_along,
+            vocals_live: Default::default(),
             crossfade_secs,
             crossfade_preserve_albums,
             info_sheet: None,
@@ -1156,9 +1166,14 @@ impl Lyra {
         };
         if let Err(e) = rune::task::spawn(name, move || {
             let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&be)));
-            handle.update_if(move |s, _| match out {
-                Ok(value) => apply(s, value),
-                Err(payload) => s.handle_panic(name, payload),
+            handle.update_if(move |s, tx| {
+                let shown = s.shown();
+                let changed = match out {
+                    Ok(value) => apply(s, value),
+                    Err(payload) => s.handle_panic(name, payload),
+                };
+                s.animate_since(shown, tx);
+                changed
             });
         }) {
             log::warn!("could not start {name}: {e}");
@@ -1221,6 +1236,25 @@ impl Lyra {
             || self.add_playlist.is_some()
             || self.info_sheet.is_some()
             || self.eq_open
+    }
+
+    /// The song and message on screen, to pass to [`Self::animate_since`].
+    pub fn shown(&self) -> Shown {
+        Shown {
+            song: self.now.as_ref().map(|tr| tr.id.clone()),
+            toast: self.toast.as_ref().map(|toast| toast.until),
+        }
+    }
+
+    /// Animates a change that no click or key press caused, which Rune applies at once: the next
+    /// song starting on its own, or a message coming or going. During an overlap the covers are
+    /// already moving (`ui::automix`).
+    pub fn animate_since(&self, before: Shown, tx: &mut rune::Tx) {
+        let now = self.shown();
+        let next_song = before.song.is_some() && now.song != before.song && self.mix.is_none();
+        if next_song || now.toast != before.toast {
+            tx.animated();
+        }
     }
 
     pub fn show_toast(&mut self, text: impl Into<String>) {

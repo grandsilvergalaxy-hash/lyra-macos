@@ -1,20 +1,32 @@
 //! Smooth transport progress without per-frame view work.
 //!
-//! While playing, the bar is bound to a render-time linear `Tween` from the current fraction to
-//! 1.0 over the time left, so the renderer animates it on its own clock. The periodic status poll
-//! only re-anchors it (one view commit) when the player drifts, seeks, pauses or changes track;
-//! between polls nothing but two `LiveText` labels are touched. Paused or scrubbing, the bar is a
-//! plain `Live<f32>`.
+//! The bar's width binds to a `Live<f32>` that moves in steps of a point or less, a few
+//! times a second. A tween to the end of the song would look the same but repaint
+//! the window on every frame, blurred glass included, for as long as music plays. Steps and the
+//! two `LiveText` labels need no view commit; a seek, pause or track change does.
 
 use std::time::Duration;
 
-use rune::{Live, LiveText, Tween};
+use rune::{Live, LiveText};
 
 use crate::theme::{fmt_time, push_time};
 
+/// The largest step of the bar, as a fraction of the song: under a point on the player's rails.
+const BAR_STEP: f64 = 1.0 / 600.0;
+
+/// Time between steps of the bar. Every choice divides a second, so the step that changes a label
+/// needs no wakeup of its own.
+fn bar_step_ms(dur_ms: f64) -> f64 {
+    let step = dur_ms * BAR_STEP;
+    [500.0, 250.0, 200.0, 100.0]
+        .into_iter()
+        .find(|ms| step >= *ms)
+        .unwrap_or(50.0)
+}
+
 pub struct Progress {
-    still: Live<f32>,
-    run: Option<Tween<f32>>,
+    /// Fraction of the song played, as the bar shows it.
+    bar: Live<f32>,
     pub elapsed: LiveText,
     pub remaining: LiveText,
     anchor_ms: f64,
@@ -31,8 +43,7 @@ pub struct Progress {
 impl Default for Progress {
     fn default() -> Self {
         Progress {
-            still: Live::new(0.0),
-            run: None,
+            bar: Live::new(0.0),
             elapsed: LiveText::new("0:00"),
             remaining: LiveText::new("-0:00"),
             anchor_ms: 0.0,
@@ -49,18 +60,10 @@ impl Default for Progress {
 /// How far a status poll may be from a user seek and still count as caught up.
 const SEEK_CATCHUP_MS: f64 = 2_500.0;
 
-/// What the bar's width binds to this commit.
-pub enum Bar<'a> {
-    Still(&'a Live<f32>),
-    Running(&'a Tween<f32>),
-}
-
 impl Progress {
-    pub fn bar(&self) -> Bar<'_> {
-        match (&self.run, self.scrub) {
-            (Some(t), None) => Bar::Running(t),
-            _ => Bar::Still(&self.still),
-        }
+    /// What the bar's width and its accessible value bind to.
+    pub fn bar(&self) -> &Live<f32> {
+        &self.bar
     }
 
     pub fn duration_ms(&self) -> f64 {
@@ -103,7 +106,7 @@ impl Progress {
         }
     }
 
-    /// Re-anchors at `pos_ms` (a view commit follows: the bar's binding changes).
+    /// Re-anchors at `pos_ms`.
     pub fn sync(&mut self, pos_ms: f64, dur_ms: f64, playing: bool, t: f64) {
         self.scrub = None;
         self.seek_pin = None;
@@ -117,11 +120,7 @@ impl Progress {
         self.anchor_t = t;
         self.playing = playing;
         let frac = self.fraction(t);
-        self.still.set(frac);
-        self.run = (self.playing && self.dur_ms > 0.0).then(|| {
-            let left = ((self.dur_ms - self.anchor_ms) / 1000.0).max(0.01);
-            Tween::linear(frac, 1.0, std::time::Duration::from_secs_f64(left))
-        });
+        self.bar.set(frac);
         self.shown_sec = -1;
         self.tick_text(t);
     }
@@ -141,23 +140,34 @@ impl Progress {
         false
     }
 
-    /// Time until the displayed second rolls over while playing, or `None` when still/scrubbing.
-    pub fn next_second_delay(&self, t: f64) -> Option<Duration> {
+    /// Time until the bar takes its next step or a label changes, or `None` when still/scrubbing.
+    pub fn next_step_delay(&self, t: f64) -> Option<Duration> {
         if !self.playing || self.scrub.is_some() {
             return None;
         }
         let pos = self.position_ms(t);
-        if self.dur_ms > 0.0 && pos >= self.dur_ms {
-            return None;
+        let step = if self.dur_ms > 0.0 {
+            if pos >= self.dur_ms {
+                return None;
+            }
+            bar_step_ms(self.dur_ms)
+        } else {
+            1000.0
+        };
+        let left = step - (pos % step);
+        Some(Duration::from_millis((left.ceil() as u64 + 10).max(20)))
+    }
+
+    /// Moves the bar and the elapsed/remaining labels along with the song (no view commit).
+    pub fn tick(&mut self, t: f64) {
+        if self.playing && self.scrub.is_none() {
+            self.bar.set(self.fraction(t));
         }
-        let rem_ms = 1000.0 - (pos % 1000.0);
-        Some(Duration::from_millis(
-            (rem_ms.ceil() as u64 + 10).clamp(50, 1010),
-        ))
+        self.tick_text(t);
     }
 
     /// Updates the elapsed/remaining labels when the second changes (no view commit).
-    pub fn tick_text(&mut self, t: f64) {
+    fn tick_text(&mut self, t: f64) {
         let p = match self.scrub {
             Some(f) => f as f64 * self.dur_ms,
             None => self.position_ms(t),
@@ -180,7 +190,7 @@ impl Progress {
 
     /// Drag preview: the bar follows the pointer through `Live` (no commit per move).
     pub fn preview(&mut self, frac: f32) {
-        self.still.set(frac.clamp(0.0, 1.0));
+        self.bar.set(frac.clamp(0.0, 1.0));
         self.scrub = Some(frac.clamp(0.0, 1.0));
         self.shown_sec = -1;
         self.tick_text(0.0);
@@ -203,7 +213,9 @@ mod tests {
         p.tick_text(3.0);
         assert_eq!(p.elapsed.get().as_ref(), "0:03");
         assert_eq!(p.remaining.get().as_ref(), "-:--");
-        assert!(p.run.is_none(), "no duration means no tween to the end");
+        p.tick(3.0);
+        assert_eq!(p.bar.get(), 0.0, "no duration means an empty bar");
+        assert_eq!(p.next_step_delay(3.0), Some(Duration::from_millis(1010)));
     }
 
     #[test]
@@ -211,12 +223,12 @@ mod tests {
         let mut p = Progress::default();
         p.sync(10_000.0, 180_000.0, true, 0.0);
         p.preview(0.5);
-        assert!((p.still.get() - 0.5).abs() < 0.001);
+        assert!((p.bar.get() - 0.5).abs() < 0.001);
         let changed = p.sync_soft(10_000.0, 180_000.0, false, 1.0);
         assert!(!changed, "a pause poll committed over the drag");
         assert!(p.scrub.is_some());
         assert!(
-            (p.still.get() - 0.5).abs() < 0.001,
+            (p.bar.get() - 0.5).abs() < 0.001,
             "the bar jumped back to the playhead while dragging"
         );
     }
@@ -237,13 +249,51 @@ mod tests {
     fn seek_pin_ignores_a_position_that_has_not_caught_up() {
         let mut p = Progress::default();
         p.sync(12_000.0, 180_000.0, true, 1.0);
-        assert_eq!(p.next_second_delay(1.25), Some(Duration::from_millis(760)));
+        assert_eq!(p.next_step_delay(1.25), Some(Duration::from_millis(260)));
         p.pin_seek(12_000.0);
         assert!(p.seek_pending_mismatch(180_000.0));
         assert!(!p.seek_pending_mismatch(12_400.0));
         p.clear_seek_pin();
         assert!(!p.seek_pending_mismatch(180_000.0));
         p.sync(12_000.0, 180_000.0, false, 1.0);
-        assert_eq!(p.next_second_delay(1.25), None);
+        assert_eq!(p.next_step_delay(1.25), None);
+    }
+
+    #[test]
+    fn bar_steps_are_small_and_land_on_label_changes() {
+        for secs in [30.0, 124.0, 215.0, 600.0, 4_000.0] {
+            let dur = secs * 1000.0;
+            let step = bar_step_ms(dur);
+            assert_eq!(1000.0 % step, 0.0, "{secs} s song");
+            assert!(
+                step / dur <= BAR_STEP,
+                "{secs} s song steps by {}",
+                step / dur
+            );
+            let mut p = Progress::default();
+            p.sync(0.0, dur, true, 0.0);
+            let (mut t, mut wakes) = (0.0, 0);
+            while let Some(wait) = p.next_step_delay(t).filter(|_| t < 4.0) {
+                t += wait.as_secs_f64();
+                p.tick(t);
+                wakes += 1;
+                assert!((p.bar.get() - p.fraction(t)).abs() < 1e-6);
+            }
+            let most = (4_000.0 / step) as usize + 1;
+            assert!(wakes <= most, "{wakes} wakeups in 4 s of a {secs} s song");
+        }
+    }
+
+    #[test]
+    fn dragging_holds_the_bar_at_the_pointer() {
+        let mut p = Progress::default();
+        p.sync(0.0, 200_000.0, true, 0.0);
+        p.preview(0.25);
+        p.tick(5.0);
+        assert_eq!(p.bar.get(), 0.25);
+        assert_eq!(p.next_step_delay(5.0), None);
+        p.scrub = None;
+        p.tick(5.0);
+        assert!((p.bar.get() - 0.025).abs() < 1e-6);
     }
 }

@@ -13,7 +13,7 @@ mod info;
 mod kit;
 mod library;
 pub mod lyrics;
-mod lyrics_options;
+pub mod lyrics_options;
 pub mod menu;
 pub mod mini;
 pub mod new_playlist;
@@ -471,7 +471,7 @@ fn overlays(
             let slot = if s.mini.active && h < 120.0 {
                 // MiniPlayer strip (84 px tall): center vertically over the strip so the toast
                 // is never pushed off-screen above y = 0.
-                pin_fill(el().key("toast-slot")).center()
+                pin_fill(el())
             } else {
                 let bottom = if s.mini.active {
                     10.0
@@ -480,17 +480,10 @@ fn overlays(
                 } else {
                     player::bar_clear_bottom(s.playbar_style) - 4.0
                 };
-                el().key("toast-slot")
-                    .pin(Some(0.0), None, Some(0.0), Some(bottom))
-                    .center()
+                el().pin(Some(0.0), None, Some(0.0), Some(bottom))
             };
-            slot.raise().child(kit::toast_capsule(
-                &toast.text,
-                toast.kind,
-                toast.action,
-                w,
-                t,
-            ))
+            let capsule = kit::toast_capsule(&toast.text, toast.kind, toast.action, w, t);
+            kit::toast_slot(slot, capsule).raise()
         }))
 }
 
@@ -1004,7 +997,7 @@ fn sidebar(s: &Lyra, leading: f32, width: f32, overlay: bool, above_bar: bool, t
             .transition(
                 Transition::offset(-(width + INSET * 2.0), 0.0).combined(Transition::opacity()),
             )
-            .transition_motion(theme::GLIDE, rune::Spring::new(0.20, 0.0))
+            .transition_motion(theme::GLIDE, theme::GLIDE_EXIT)
             .motion(theme::GLIDE)
             .child(inner),
         PANEL_R,
@@ -1230,6 +1223,58 @@ mod tests {
         assert!(!rt.state.fullscreen);
         assert!(rt.find("player").is_some());
         assert!(rt.drawn_above("player").is_empty());
+    }
+
+    #[test]
+    fn covers_and_messages_move_when_no_click_caused_the_change() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.play_album("album-0", crate::queue::Start::Play);
+        let mut rt = Runtime::new(app, view, (1280.0, 900.0), Env::default());
+        for _ in 0..20 {
+            rt.frame(0.02);
+        }
+        // `(staying, leaving)` elements whose key starts with `key`.
+        let count = |rt: &Runtime<Lyra>, key: &str| {
+            let found: Vec<bool> = rt
+                .elements()
+                .iter()
+                .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with(key)))
+                .map(|e| e.exiting)
+                .collect();
+            let leaving = found.iter().filter(|exiting| **exiting).count();
+            (found.len() - leaving, leaving)
+        };
+        assert_eq!(count(&rt, "cover-"), (1, 0));
+
+        rt.update(|s, tx| {
+            let shown = s.shown();
+            s.play_album("album-1", crate::queue::Start::Play);
+            s.show_info_toast("Next album");
+            s.animate_since(shown, tx);
+        });
+        rt.frame(0.02);
+        rt.frame(0.02);
+        assert_eq!(count(&rt, "cover-"), (1, 1), "the old cover fades off");
+        assert_eq!(count(&rt, "toast-slot"), (1, 0));
+        for _ in 0..30 {
+            rt.frame(0.02);
+        }
+        assert_eq!(count(&rt, "cover-"), (1, 0));
+
+        rt.update(|s, tx| {
+            let shown = s.shown();
+            s.toast = None;
+            s.animate_since(shown, tx);
+        });
+        rt.frame(0.02);
+        rt.frame(0.02);
+        assert_eq!(count(&rt, "toast-slot"), (0, 1), "the message fades out");
+        for _ in 0..30 {
+            rt.frame(0.02);
+        }
+        assert_eq!(count(&rt, "toast-slot"), (0, 0));
     }
 
     #[test]
@@ -1531,7 +1576,7 @@ mod frame_tests {
             Some(0.0),
             WindowActions::default(),
         );
-        let panel = rect(&rt, "inspector-Playing next").expect("inspector");
+        let panel = rect(&rt, "inspector").expect("inspector");
         assert_eq!(panel[1], INSET);
         let caption = rect(&rt, "breeze-caption").expect("buttons");
         let close = rect(&rt, "close-drawer").expect("close");
@@ -1548,7 +1593,7 @@ mod frame_tests {
             Some(room),
             WindowActions::default(),
         );
-        let panel = rect(&rt, "inspector-Lyrics").expect("inspector");
+        let panel = rect(&rt, "inspector").expect("inspector");
         assert_eq!(panel[1], INSET);
         let close = rect(&rt, "close-drawer").expect("close");
         assert!(close[0] + close[2] <= W - room, "{close:?}");

@@ -15,8 +15,8 @@ use crate::ui::kit::{
     self, ChildOpt, Tint, button_box, flex_col, glass, ic, icon_btn, pin_fill, toggle_btn,
 };
 use crate::ui::player::{
-    clock_label, clock_sample, drawer_body, live_progress_fill, play_pause_btn, scrub_drag,
-    scrubber_track, volume_slider,
+    clock_label, clock_sample, drawer_body, play_pause_btn, scrub_drag, scrubber_track,
+    volume_slider,
 };
 
 pub const SQUARE_SIZE: (f32, f32) = (340.0, 340.0);
@@ -578,23 +578,22 @@ fn strip_meta_block(s: &Lyra, t: Theme) -> El {
 }
 
 fn strip_edge_scrubber(s: &Lyra, t: Theme) -> El {
-    let fill = live_progress_fill(
-        s,
-        el().key("mini-strip-fill")
-            .w_full()
-            .h_full()
-            .origin(0.0, 0.5)
-            .fill(t.accent),
-    );
+    let fill = el()
+        .key("mini-strip-fill")
+        .w_full()
+        .h_full()
+        .origin(0.0, 0.5)
+        .fill(t.accent)
+        .live_w_frac(s.progress.bar());
     let dur = s.progress.duration_ms();
-    let frac = s.progress.fraction(s.clock);
     el().key("mini-progress")
         .pin(Some(0.0), None, Some(0.0), Some(0.0))
         .h(10.0)
         .hover_group()
         .role("slider")
         .label("Song position")
-        .range_value((frac * 100.0) as f64, 0.0, 100.0)
+        .range_value(0.0, 0.0, 1.0)
+        .live_range_value(s.progress.bar())
         .focusable(true)
         .on_step(|s: &mut Lyra, delta: i32, _tx: &mut rune::Tx| {
             s.seek_by(f64::from(delta) * 5_000.0);
@@ -669,15 +668,14 @@ fn track_meta_block(s: &Lyra, t: Theme) -> El {
 }
 
 fn progress_bar(s: &Lyra, key: &str, fill_key: &str, radius: f32, track: Color, t: Theme) -> El {
-    let fill = live_progress_fill(
-        s,
-        el().key(fill_key)
-            .w_full()
-            .h_full()
-            .radius(radius)
-            .origin(0.0, 0.5)
-            .fill(t.accent),
-    );
+    let fill = el()
+        .key(fill_key)
+        .w_full()
+        .h_full()
+        .radius(radius)
+        .origin(0.0, 0.5)
+        .fill(t.accent)
+        .live_w_frac(s.progress.bar());
     el().key(key)
         .h(3.0)
         .radius(radius)

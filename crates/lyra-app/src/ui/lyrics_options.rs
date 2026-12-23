@@ -1,6 +1,6 @@
 //! Sing-Along and lyrics text controls, kept out of the lyrics behind one button in the header.
 
-use rune::{Align, Color, Drag, El, Phase, Side, Tx, col, el, row};
+use rune::{Align, Color, Drag, El, Live, LiveText, Phase, Side, Tx, col, el, row, text};
 
 use crate::app::{Lyra, Panel};
 use crate::icons;
@@ -111,13 +111,10 @@ fn sing_along(s: &Lyra, t: Theme) -> El {
             )
             .key("sing-along-unavailable")
         }))
-        .child_opt((on && !bypassed).then(|| vocals_slider(s.sing_along.vocal_level, t)))
+        .child_opt((on && !bypassed).then(|| vocals_slider(s, t)))
 }
 
-fn vocals_slider(level: f32, t: Theme) -> El {
-    let level = level.clamp(0.0, 1.0);
-    let pct = (level * 100.0).round() as u32;
-    let thumb = 14.0;
+fn vocals_slider(s: &Lyra, t: Theme) -> El {
     col()
         .w_full()
         .gap(2.0)
@@ -126,46 +123,103 @@ fn vocals_slider(level: f32, t: Theme) -> El {
                 .w_full()
                 .child(kit::label("Vocals", theme::SMALL, t.text2))
                 .child(el().grow(1.0))
-                .child(kit::label(format!("{pct}%"), theme::NUM, t.text2)),
+                .child(vocals_percent(s, t)),
+        )
+        .child(vocals_track("sing-along-slider", s, t))
+}
+
+const VOCALS_W: f32 = ROW_W;
+const VOCALS_THUMB: f32 = 14.0;
+
+/// The vocal level as its sliders show it. A drag moves the thumb, the fill and the percentage
+/// through these, so the lyrics and glass around them are not rebuilt.
+pub struct VocalsLive {
+    level: Live<f32>,
+    thumb: Live<[f32; 2]>,
+    percent: LiveText,
+}
+
+impl Default for VocalsLive {
+    fn default() -> Self {
+        Self {
+            level: Live::new(0.0),
+            thumb: Live::new([0.0; 2]),
+            percent: LiveText::new(""),
+        }
+    }
+}
+
+impl VocalsLive {
+    fn show(&self, level: f32) {
+        let level = level.clamp(0.0, 1.0);
+        self.level.set(level);
+        self.thumb.set([(VOCALS_W - VOCALS_THUMB) * level, 0.0]);
+        self.percent.set(format!("{:.0}%", level * 100.0));
+    }
+}
+
+/// The level beside a [`vocals_track`].
+pub fn vocals_percent(s: &Lyra, t: Theme) -> El {
+    // Live text keeps its box, so the box fits the widest value.
+    el().w(38.0).items_end().child(
+        text("100%")
+            .font(theme::NUM)
+            .color(t.text2)
+            .live_text(&s.vocals_live.percent),
+    )
+}
+
+/// The Sing-Along vocal level slider, in the lyrics options and in Settings.
+pub fn vocals_track(key: &str, s: &Lyra, t: Theme) -> El {
+    let live = &s.vocals_live;
+    live.show(s.sing_along.vocal_level);
+    el().key(key)
+        .size(VOCALS_W, 22.0)
+        .center_y()
+        .role("slider")
+        .label("Vocals")
+        .range_value(0.0, 0.0, 1.0)
+        .live_range_value(&live.level)
+        .focusable(true)
+        .on_step(|s: &mut Lyra, delta: i32, _tx: &mut Tx| {
+            s.set_sing_along_vocal_level(s.sing_along.vocal_level + delta as f32 * 0.05);
+        })
+        .on_step_limit(|s: &mut Lyra, max: bool, _tx: &mut Tx| {
+            s.set_sing_along_vocal_level(if max { 1.0 } else { 0.0 });
+        })
+        .on_drag(|s: &mut Lyra, d: &mut Drag, tx: &mut Tx| {
+            let f = (d.x / d.w.max(1.0)).clamp(0.0, 1.0);
+            if d.phase == Phase::Up {
+                s.set_sing_along_vocal_level(f);
+            } else {
+                s.set_sing_along_vocal_level_preview(f);
+                s.vocals_live.show(f);
+                tx.live_only();
+            }
+        })
+        .child(
+            el().size(VOCALS_W, 4.0)
+                .radius(2.0)
+                .fill(t.track)
+                .a11y_hidden()
+                .child(
+                    el().w_full()
+                        .h_full()
+                        .radius(2.0)
+                        .origin(0.0, 0.5)
+                        .fill(t.accent)
+                        .live_w_frac(&live.level),
+                ),
         )
         .child(
-            el().key("sing-along-slider")
-                .size(ROW_W, 22.0)
-                .center_y()
-                .role("slider")
-                .label("Vocals")
-                .range_value(f64::from(pct), 0.0, 100.0)
-                .focusable(true)
-                .on_step(|s: &mut Lyra, delta: i32, _tx: &mut Tx| {
-                    s.set_sing_along_vocal_level(s.sing_along.vocal_level + delta as f32 * 0.05);
-                })
-                .on_step_limit(|s: &mut Lyra, max: bool, _tx: &mut Tx| {
-                    s.set_sing_along_vocal_level(if max { 1.0 } else { 0.0 });
-                })
-                .on_drag(|s: &mut Lyra, d: &mut Drag, _tx: &mut Tx| {
-                    let f = (d.x / d.w.max(1.0)).clamp(0.0, 1.0);
-                    if d.phase == Phase::Up {
-                        s.set_sing_along_vocal_level(f);
-                    } else {
-                        s.set_sing_along_vocal_level_preview(f);
-                    }
-                })
-                .child(
-                    el().size(ROW_W, 4.0)
-                        .radius(2.0)
-                        .fill(t.track)
-                        .a11y_hidden()
-                        .child(el().size(ROW_W * level, 4.0).radius(2.0).fill(t.accent)),
-                )
-                .child(
-                    el().absolute((ROW_W - thumb) * level, (22.0 - thumb) / 2.0)
-                        .size(thumb, thumb)
-                        .radius(thumb / 2.0)
-                        .fill(Color::WHITE)
-                        .border(0.75, Color::BLACK.alpha(0.22))
-                        .shadow(1.0, 2.0, Color::BLACK.alpha(0.24))
-                        .a11y_hidden(),
-                ),
+            el().absolute(0.0, (22.0 - VOCALS_THUMB) / 2.0)
+                .live_offset(&live.thumb)
+                .size(VOCALS_THUMB, VOCALS_THUMB)
+                .radius(VOCALS_THUMB / 2.0)
+                .fill(Color::WHITE)
+                .border(0.75, Color::BLACK.alpha(0.22))
+                .shadow(1.0, 2.0, Color::BLACK.alpha(0.24))
+                .a11y_hidden(),
         )
 }
 
@@ -310,5 +364,16 @@ mod tests {
         rt.frame(0.5);
         assert!(!rt.state.lyrics_options_open);
         assert!(rt.find("fs-lyrics-options").is_none());
+    }
+
+    #[test]
+    fn vocal_sliders_follow_the_level() {
+        let live = VocalsLive::default();
+        live.show(0.25);
+        assert_eq!(live.level.get(), 0.25);
+        assert_eq!(live.percent.get().as_ref(), "25%");
+        live.show(2.0);
+        assert_eq!(live.thumb.get()[0], VOCALS_W - VOCALS_THUMB);
+        assert_eq!(live.percent.get().as_ref(), "100%");
     }
 }

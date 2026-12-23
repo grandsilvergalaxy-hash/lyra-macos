@@ -900,7 +900,7 @@ impl Lyra {
             if poll_due && !self.sync && !self.status_in_flight {
                 self.poll_status(t);
             }
-            self.progress.tick_text(t);
+            self.progress.tick(t);
             if !self.lyrics_on_screen() {
                 // Hidden line changes need no view commits. Recompute from the
                 // current playhead when the lyrics panel opens again.
@@ -959,7 +959,7 @@ impl Lyra {
             return status;
         }
         self.progress
-            .next_second_delay(t)
+            .next_step_delay(t)
             .into_iter()
             .chain(status)
             .min()

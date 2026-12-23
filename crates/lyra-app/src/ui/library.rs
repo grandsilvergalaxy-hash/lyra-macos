@@ -813,7 +813,7 @@ fn playlists_view_toggle(mode: PlaylistsViewMode, t: Theme) -> El {
                label: &'static str,
                target: PlaylistsViewMode| {
         let active = mode == target;
-        let mut btn = row()
+        row()
             .key(key)
             .w(32.0)
             .h(seg_h)
@@ -829,11 +829,12 @@ fn playlists_view_toggle(mode: PlaylistsViewMode, t: Theme) -> El {
             .press(t.press)
             .motion(theme::SNAP)
             .on_press(move |s: &mut Lyra| s.set_playlists_view(target))
-            .child(ic(icon, 13.5, if active { t.accent_text } else { t.text2 }));
-        if active {
-            btn = btn.fill(active_fill).shadow(0.5, 2.0, t.shadow_soft);
-        }
-        btn
+            .child_opt(active.then(|| {
+                kit::sliding_pill("playlists-view-pill", kit::TOOLBAR_SEG_R)
+                    .fill(active_fill)
+                    .shadow(0.5, 2.0, t.shadow_soft)
+            }))
+            .child(ic(icon, 13.5, if active { t.accent_text } else { t.text2 }))
     };
     row()
         .key("playlists-view-toggle")
@@ -1846,12 +1847,7 @@ mod tests {
                 if expect_inspector {
                     let inspector = elems
                         .iter()
-                        .find(|e| {
-                            e.key
-                                .as_deref()
-                                .is_some_and(|k| k.starts_with("inspector-"))
-                                && !e.exiting
-                        })
+                        .find(|e| e.key.as_deref() == Some("inspector") && !e.exiting)
                         .expect("inspector")
                         .rect;
                     assert!(

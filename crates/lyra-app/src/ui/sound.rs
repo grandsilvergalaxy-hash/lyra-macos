@@ -13,6 +13,7 @@ use crate::app::{Load, Lyra};
 use crate::icons;
 use crate::theme::{self, Theme};
 use crate::ui::kit::{self, ChildOpt, flex_col, ic, icon_btn, secondary_btn, toggle_btn};
+use crate::ui::lyrics_options::{vocals_percent, vocals_track};
 use crate::ui::settings::{card_head, settings_card, switch};
 
 pub fn output_button(s: &Lyra, t: Theme) -> El {
@@ -835,11 +836,7 @@ fn loudness_section(s: &Lyra, t: Theme) -> El {
     section
 }
 
-fn sing_along_slider(level: f32, t: Theme) -> El {
-    let clamped = level.clamp(0.0, 1.0);
-    let pct = (clamped * 100.0).round() as u32;
-    let (w, thumb): (f32, f32) = (172.0, 14.0);
-    let thumb_x = ((w - thumb) * clamped).clamp(0.0, w - thumb);
+fn sing_along_slider(s: &Lyra, t: Theme) -> El {
     row()
         .key("sing-along-level-row")
         .w_full()
@@ -861,70 +858,21 @@ fn sing_along_slider(level: f32, t: Theme) -> El {
                 .center_y()
                 .gap(8.0)
                 .child(kit::label("0%", theme::NUM_TINY, t.text3))
-                .child(
-                    el().key("settings-sing-along-slider")
-                        .size(w, 22.0)
-                        .center_y()
-                        .role("slider")
-                        .label("Vocal level")
-                        .range_value(f64::from(pct), 0.0, 100.0)
-                        .focusable(true)
-                        .on_step(|s: &mut Lyra, delta: i32, _tx: &mut Tx| {
-                            s.set_sing_along_vocal_level(
-                                s.sing_along.vocal_level + delta as f32 * 0.05,
-                            );
-                        })
-                        .on_step_limit(|s: &mut Lyra, max: bool, _tx: &mut Tx| {
-                            s.set_sing_along_vocal_level(if max { 1.0 } else { 0.0 });
-                        })
-                        .on_drag(move |s: &mut Lyra, d: &mut Drag, _tx: &mut Tx| {
-                            let f = (d.x / d.w.max(1.0)).clamp(0.0, 1.0);
-                            if d.phase == Phase::Up {
-                                s.set_sing_along_vocal_level(f);
-                            } else {
-                                s.set_sing_along_vocal_level_preview(f);
-                            }
-                        })
-                        .child(
-                            el().size(w, 4.0)
-                                .radius(2.0)
-                                .fill(t.track)
-                                .a11y_hidden()
-                                .child(el().size(w * clamped, 4.0).radius(2.0).fill(t.accent)),
-                        )
-                        .child(
-                            el().absolute(thumb_x, (22.0 - thumb) / 2.0)
-                                .size(thumb, thumb)
-                                .radius(thumb / 2.0)
-                                .fill(if t.dark {
-                                    Color::srgb(0xE5E5EA)
-                                } else {
-                                    Color::WHITE
-                                })
-                                .border(0.75, Color::BLACK.alpha(if t.dark { 0.25 } else { 0.20 }))
-                                .shadow(1.0, 2.5, Color::BLACK.alpha(0.24))
-                                .a11y_hidden(),
-                        ),
-                )
+                .child(vocals_track("settings-sing-along-slider", s, t))
                 .child(kit::label("100%", theme::NUM_TINY, t.text3))
-                .child(el().w(38.0).items_end().child(kit::label(
-                    format!("{pct}%"),
-                    theme::NUM,
-                    t.text2,
-                ))),
+                .child(vocals_percent(s, t)),
         )
 }
 
 fn sing_along_section(s: &Lyra, t: Theme) -> El {
     let sa = s.sing_along;
     let bypassed = sa.enabled && s.status.sing_along_bypassed;
-    let pct = (sa.vocal_level.clamp(0.0, 1.0) * 100.0).round() as u32;
-    let sub: Cow<'_, str> = if bypassed {
-        Cow::Borrowed("On · Bypassed for this track (mono / unsupported)")
+    let sub = if bypassed {
+        "On · Bypassed for this track (mono / unsupported)"
     } else if sa.enabled {
-        Cow::Owned(format!("On · Vocal level {pct}%"))
+        "On"
     } else {
-        Cow::Borrowed("Reduces center-panned vocals in stereo mixes. Results vary by track.")
+        "Reduces center-panned vocals in stereo mixes. Results vary by track."
     };
     let sub_color = if bypassed {
         t.amber
@@ -949,7 +897,7 @@ fn sing_along_section(s: &Lyra, t: Theme) -> El {
                             .child(kit::label("Sing-Along", theme::BODY, t.text))
                             .child(kit::beta_badge("sing-along-beta", t)),
                     )
-                    .child(kit::label_wrap(sub.as_ref(), theme::SMALL, sub_color)),
+                    .child(kit::label_wrap(sub, theme::SMALL, sub_color)),
             )
             .child(
                 switch("settings-sing-along-switch", "Sing-Along", sa.enabled, t)
@@ -967,7 +915,7 @@ fn sing_along_section(s: &Lyra, t: Theme) -> El {
                 .radius(10.0)
                 .fill(t.surface_alt)
                 .border(1.0, t.sep_subtle)
-                .child(sing_along_slider(sa.vocal_level, t))
+                .child(sing_along_slider(s, t))
                 .child_opt(bypassed.then(|| {
                     kit::label_wrap(
                         "Bypassed for this track (mono / unsupported).",

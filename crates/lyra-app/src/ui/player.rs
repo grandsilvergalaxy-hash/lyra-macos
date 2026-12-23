@@ -12,7 +12,6 @@ use rune::{
 
 use crate::app::{LibTab, Lyra, Page, Panel, PlaybarStyle};
 use crate::icons;
-use crate::progress::Bar;
 use crate::queue::Repeat;
 use crate::theme::{self, Theme};
 use crate::ui::automix;
@@ -92,13 +91,6 @@ pub(super) fn play_pause_btn(
         .child(play_glyph(playing, glyph_size, ink))
 }
 
-pub(super) fn live_progress_fill(s: &Lyra, fill: El) -> El {
-    match s.progress.bar() {
-        Bar::Still(l) => fill.live_w_frac(l),
-        Bar::Running(tw) => fill.live_w_frac(tw),
-    }
-}
-
 pub(super) fn scrub_drag(s: &mut Lyra, d: &mut rune::Drag, tx: &mut rune::Tx, dur: f64) {
     let f = (d.x / d.w.max(1.0)).clamp(0.0, 1.0);
     match d.phase {
@@ -128,24 +120,23 @@ pub(super) fn scrubber_track(
     active_fill: Color,
 ) -> El {
     let r = rail_h / 2.0;
-    let fill = live_progress_fill(
-        s,
-        el().key(fill_key)
-            .w_full()
-            .h_full()
-            .radius(r)
-            .origin(0.0, 0.5)
-            .fill(active_fill),
-    );
+    let fill = el()
+        .key(fill_key)
+        .w_full()
+        .h_full()
+        .radius(r)
+        .origin(0.0, 0.5)
+        .fill(active_fill)
+        .live_w_frac(s.progress.bar());
     let dur = s.progress.duration_ms();
-    let frac = s.progress.fraction(s.clock);
     el().key(slider_key)
         .h(hit_h)
         .center_y()
         .hover_group()
         .role("slider")
         .label("Song position")
-        .range_value((frac * 100.0) as f64, 0.0, 100.0)
+        .range_value(0.0, 0.0, 1.0)
+        .live_range_value(s.progress.bar())
         .focusable(true)
         .on_step(|s: &mut Lyra, delta: i32, _tx: &mut rune::Tx| {
             s.seek_by(f64::from(delta) * 5_000.0);
@@ -1404,6 +1395,7 @@ const INSPECTOR_TITLE: f32 = 120.0;
 /// panels are. `trail` is the room the window's own buttons take from the window's right edge,
 /// over the panel's top-right corner: the header keeps its title and close button clear of them.
 pub fn inspector(s: &Lyra, w: f32, trail: f32, t: Theme) -> El {
+    let (fade_in, fade_out) = theme::page_fade();
     let (title, body) = drawer_body(s, s.panel, w, 18.0, t);
     // Clear of the window buttons by the header's own 10-point margin. Where that leaves too
     // little room for the title, the header moves down below the buttons instead.
@@ -1411,7 +1403,7 @@ pub fn inspector(s: &Lyra, w: f32, trail: f32, t: Theme) -> El {
     let header_below = clear > 0.0 && w - 18.0 - 10.0 - clear - INSPECTOR_BUTTONS < INSPECTOR_TITLE;
     let head_pr = if header_below { 10.0 } else { 10.0 + clear };
     glass(
-        el().key(format!("inspector-{title}"))
+        el().key("inspector")
             .pin(
                 None,
                 Some(INSET),
@@ -1421,7 +1413,7 @@ pub fn inspector(s: &Lyra, w: f32, trail: f32, t: Theme) -> El {
             .w(w)
             .clip_rounded(PANEL_R)
             .transition(Transition::offset(28.0, 0.0).combined(Transition::opacity()))
-            .transition_motion(theme::GLIDE, rune::Spring::new(0.20, 0.0))
+            .transition_motion(theme::GLIDE, theme::GLIDE_EXIT)
             .child(
                 col()
                     .w_full()
@@ -1455,7 +1447,20 @@ pub fn inspector(s: &Lyra, w: f32, trail: f32, t: Theme) -> El {
                                     .on_press(|s: &mut Lyra| s.panel = Panel::None),
                             ),
                     )
-                    .child(body),
+                    .child(
+                        // Lyrics and the queue trade places inside the same glass.
+                        el().key("inspector-body")
+                            .w_full()
+                            .grow(1.0)
+                            .min_h(0.0)
+                            .child(
+                                pin_fill(col().key(format!("drawer-{:?}", s.panel)))
+                                    .min_h(0.0)
+                                    .transition(Transition::opacity())
+                                    .transition_opacity_motion(fade_in, fade_out)
+                                    .child(body),
+                            ),
+                    ),
             ),
         PANEL_R,
         Tint::Panel,
@@ -2254,9 +2259,12 @@ fn fs_panel_view(s: &Lyra, panel_w: f32, panel_h: f32, reduced: bool, t: Theme) 
     } else {
         super::lyrics::big(s, panel_w, panel_h, reduced)
     };
+    let (fade_in, fade_out) = theme::page_fade();
     el().key(format!("fs-panel-{:?}", s.fs_panel))
         .w(panel_w)
         .transition(Transition::offset(0.0, 12.0).combined(Transition::opacity()))
+        .transition_motion(theme::GLIDE, theme::GLIDE_EXIT)
+        .transition_opacity_motion(fade_in, fade_out)
         .child(panel)
 }
 
@@ -2332,18 +2340,21 @@ fn fs_tabs(s: &Lyra) -> El {
             .px(12.0)
             .center()
             .radius(14.0)
-            .fill(if active {
-                Color::WHITE.alpha(0.18)
-            } else {
+            .hover(if active {
                 Color::TRANSPARENT
+            } else {
+                Color::WHITE.alpha(0.10)
             })
-            .hover(Color::WHITE.alpha(0.10))
             .press(Color::WHITE.alpha(0.18))
             .role("tab")
             .label(label)
             .checked(active)
             .focusable(true)
             .on_press(move |s: &mut Lyra| s.set_fs_panel(target))
+            .child_opt(
+                active
+                    .then(|| kit::sliding_pill("fs-tab-pill", 14.0).fill(Color::WHITE.alpha(0.18))),
+            )
             .child(text(label).font(theme::SMALL_STRONG).color(if active {
                 Color::WHITE
             } else {

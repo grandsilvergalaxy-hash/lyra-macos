@@ -1,11 +1,13 @@
 //! Lyra's visual system: neutral macOS-style dark & light themes, selectable accents,
 //! restrained typography, and artwork palettes used only for full-screen Now Playing.
 
+use std::cell::RefCell;
 use std::fmt;
+use std::thread::LocalKey;
 
 use lyra_core::Artwork;
 use rune::tok::{Family, TextStyle};
-use rune::{Color, Spring, oklch};
+use rune::{Anim, AnimExt, Color, Curve, Easing, Spring, oklch};
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -273,7 +275,48 @@ pub(crate) fn oklch_gamut(l: f32, c: f32, h_deg: f32) -> Color {
     oklch(l, lo, h_deg)
 }
 
+/// The exact values of `N` colours, as part of a cache key.
+type Bits<const N: usize> = [[u32; 4]; N];
+
+/// The latest results of a colour search, newest last.
+type Memo<K, V> = RefCell<Vec<(K, V)>>;
+
+/// `build()`, or its earlier result for the same `key`. Views resolve the same one or two themes
+/// on every commit, and each search tries dozens of colours.
+fn memoized<K: PartialEq, V: Copy>(
+    cache: &'static LocalKey<Memo<K, V>>,
+    key: K,
+    build: impl FnOnce() -> V,
+) -> V {
+    const KEEP: usize = 16;
+    cache.with_borrow_mut(|entries| {
+        if let Some((_, v)) = entries.iter().find(|(k, _)| *k == key) {
+            return *v;
+        }
+        let v = build();
+        if entries.len() == KEEP {
+            entries.remove(0);
+        }
+        entries.push((key, v));
+        v
+    })
+}
+
+/// `c`'s exact value, for cache and memo keys.
+pub fn color_bits(c: Color) -> [u32; 4] {
+    [c.r, c.g, c.b, c.a].map(f32::to_bits)
+}
+
 fn custom_accent_colors(rgb: u32, dark: bool, bg: Color, surface: Color) -> (Color, Color) {
+    thread_local! {
+        static CACHE: Memo<(u32, bool, Bits<2>), (Color, Color)> = const { RefCell::new(Vec::new()) };
+    }
+    memoized(&CACHE, (rgb, dark, [bg, surface].map(color_bits)), || {
+        search_accent_colors(rgb, dark, bg, surface)
+    })
+}
+
+fn search_accent_colors(rgb: u32, dark: bool, bg: Color, surface: Color) -> (Color, Color) {
     let base = Color::srgb(rgb);
     let [l0, c0, h0] = to_oklch(base);
 
@@ -345,6 +388,25 @@ fn clamp_accent_text_oklch(
 }
 
 fn derive_readable_text(
+    text: Color,
+    bg: Color,
+    surface: Color,
+    base_alpha: f32,
+    min_ratio: f32,
+) -> Color {
+    thread_local! {
+        static CACHE: Memo<(Bits<3>, [u32; 2]), Color> = const { RefCell::new(Vec::new()) };
+    }
+    let key = (
+        [text, bg, surface].map(color_bits),
+        [base_alpha, min_ratio].map(f32::to_bits),
+    );
+    memoized(&CACHE, key, || {
+        search_readable_text(text, bg, surface, base_alpha, min_ratio)
+    })
+}
+
+fn search_readable_text(
     text: Color,
     bg: Color,
     surface: Color,
@@ -1216,10 +1278,36 @@ impl InterfaceFont {
 pub const SNAP: Spring = Spring::new(0.24, 0.0);
 /// Sidebar collapse, drawers and page navigation.
 pub const GLIDE: Spring = Spring::new(0.36, 0.0);
+/// Drawers and panels leaving.
+pub const GLIDE_EXIT: Spring = Spring::new(0.24, 0.0);
+/// The selection sliding from one segment or tab to another.
+pub const TAB_SLIDE: Spring = Spring::new(0.28, 0.0);
+/// Dialogs.
+pub const SHEET_IN: Spring = Spring::new(0.34, 0.0);
+/// Menus and popovers growing out of their button, and sinking back into it.
+pub const POPOVER_IN: Spring = Spring::new(0.22, 0.0);
+pub const POPOVER_OUT: Spring = Spring::new(0.18, 0.0);
 /// Shared-element artwork flights into album pages and Now Playing.
 pub const FLIGHT: Spring = Spring::new(0.46, 0.06);
 /// Slow artwork colour crossfade in full-screen Now Playing.
 pub const WASH: Spring = Spring::new(1.2, 0.0);
+
+/// Opacity curves `(enter, exit)` of a menu, dialog or message.
+pub fn quick_fade() -> (Anim, Anim) {
+    (
+        Curve::tween(0.14, Easing::EASE_OUT).into(),
+        Curve::tween(0.11, Easing::EASE_OUT).into(),
+    )
+}
+
+/// Opacity curves `(enter, exit)` of one page or panel replacing another. The old one is nearly
+/// gone before the new one shows, so their text never overlaps.
+pub fn page_fade() -> (Anim, Anim) {
+    (
+        Curve::tween(0.18, Easing::EASE_OUT).delay(0.06),
+        Curve::tween(0.10, Easing::EASE_OUT).into(),
+    )
+}
 
 // ── Artwork palette (used only for full-screen Now Playing & placeholders) ───
 
