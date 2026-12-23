@@ -631,7 +631,9 @@ impl Lyra {
     }
 
     pub fn seek_ms(&mut self, ms: f64) {
-        if self.now.is_none() || self.stream_hold() {
+        // After Stop there is nothing to seek in.
+        let stopped = self.now.is_none() || self.status.state == PlayerState::Idle;
+        if stopped || self.stream_hold() {
             return;
         }
         let d = self.progress.duration_ms();
@@ -1936,6 +1938,9 @@ mod tests {
         assert!(app.pending_play.is_some());
         app.stop_playback();
         assert!(app.pending_play.is_none());
+        app.sync = true;
+        app.seek_ms(60_000.0);
+        assert_eq!(app.status.state, PlayerState::Idle);
     }
 
     #[test]
