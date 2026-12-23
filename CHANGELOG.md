@@ -7,6 +7,21 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+- The heart no longer offers to undo a favourite, because Apple only lets its own Music apps do that. Lyra tells you when Apple refuses a new favourite.
+
+### Fixed
+- Libraries of more than 4,100 songs load completely. Lyra used to leave out the rest without a warning.
+- A song whose stream dies continues where it stopped, for example after a very long pause. Play also resumes there instead of starting over.
+- Jumping within a song while your internet is down no longer leaves Lyra on Loading for good. After a very long pause, it no longer fails with "not signed in".
+- Stop also cancels an album, a station or songs requested from a terminal that are still loading.
+- After you unplug the audio device you chose, the next song plays on the default device.
+- A radio station continues when its next songs arrive after the last one ended.
+- Signing out also removes the account's queue, playlists and hidden songs from the window.
+- Adding something to your library while Songs is loading no longer leaves Songs loading for good.
+- Covers that failed to load come back once your internet does.
+- Try Again works for artists in your library, and New, genres and search categories have the button too.
+
 ## [0.6.3] - 2026-12-23
 
 ### Changed
