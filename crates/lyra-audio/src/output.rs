@@ -181,6 +181,7 @@ pub(super) fn play(mut decoder: Decoder, output: Output, controls: &Controls) ->
     let mut decode_track_gen = 0u64;
     let mut current_start_offset = output.start_offset;
     let mut current_duration = controls.active_duration();
+    let mut target = output.clone();
     loop {
         let format = decoder.format();
         let (fed, result) = play_at_format(
@@ -192,12 +193,17 @@ pub(super) fn play(mut decoder: Decoder, output: Output, controls: &Controls) ->
             decode_track_gen,
             current_start_offset,
             current_duration,
-            output.clone(),
+            target,
             controls,
             format.rate,
             format.channels,
         );
-        match fed? {
+        let fed = fed?;
+        if matches!(fed, Fed::End) {
+            return result;
+        }
+        target = still_connected(output.clone());
+        match fed {
             Fed::End => return result,
             // A handoff or post-crossfade switch brought another rate or channel count:
             // drain this stream, then open one at the new format.
@@ -1223,17 +1229,29 @@ fn render(
         if controls.stopped.load(Ordering::Acquire) {
             return Ok(());
         }
-        current = output.clone();
-        if let Some(target) = &current.target
-            && let Ok(devices) = crate::output_devices()
-            && !devices
-                .iter()
-                .any(|d| &d.node_name == target && d.available)
-        {
-            log::warn!("audio output {target} is not connected; playing on the system default");
-            current.target = None;
-        }
+        current = still_connected(output.clone());
     }
+}
+
+/// `output` as it can be opened now: on the system default while its chosen device is gone.
+/// Opening a device that is not there waits for it, then fails.
+fn still_connected(output: Output) -> Output {
+    match (&output.target, crate::output_devices()) {
+        (Some(_), Ok(devices)) => without_missing(output, &devices),
+        _ => output,
+    }
+}
+
+fn without_missing(mut output: Output, devices: &[crate::OutputDevice]) -> Output {
+    let gone = output.target.take_if(|target| {
+        !devices
+            .iter()
+            .any(|d| d.node_name == *target && d.available)
+    });
+    if let Some(target) = gone {
+        log::warn!("audio output {target} is not connected; playing on the system default");
+    }
+    output
 }
 
 type Interrupted = (String, ReturnedRt);
@@ -2021,6 +2039,27 @@ fn format_pod(rate: u32, channels: u8, surround_rear_51: bool) -> Result<Vec<u8>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chosen_device_that_is_gone_is_left_for_the_default() {
+        let device = |name: &str, available| crate::OutputDevice {
+            node_name: name.into(),
+            description: String::new(),
+            is_default: false,
+            kind: crate::DeviceKind::Usb,
+            available,
+            channels: 2,
+            surround_rear_51: false,
+        };
+        let output = Output {
+            target: Some("dac".into()),
+            ..Output::default()
+        };
+        let target = |devices: &[_]| without_missing(output.clone(), devices).target;
+        assert_eq!(target(&[device("dac", true)]).as_deref(), Some("dac"));
+        assert_eq!(target(&[device("dac", false)]), None);
+        assert_eq!(target(&[device("speaker", true)]), None);
+    }
 
     #[test]
     fn prefill_signals_once_even_when_a_block_is_larger_than_the_ring() {

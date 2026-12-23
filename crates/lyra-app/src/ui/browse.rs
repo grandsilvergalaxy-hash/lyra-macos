@@ -401,5 +401,5 @@ fn loading(key: &str, t: Theme) -> El {
 }
 
 fn failed(key: &str, msg: &str, t: Theme) -> El {
-    kit::failed_state(key, &icons::CLOSE, "Couldn't load this page", msg, false, t)
+    kit::failed_state(key, &icons::CLOSE, "Couldn't load this page", msg, true, t)
 }

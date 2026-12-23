@@ -9,7 +9,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use lyra_core::Artwork;
 use rune::Pixels;
@@ -25,6 +25,8 @@ pub const SMALL: u32 = 360;
 /// Heroes and full-screen Now Playing.
 pub const LARGE: u32 = 600;
 const CAP: usize = 512;
+/// A cover that failed to load is asked for again after this long. The network may be back.
+const MISSING_RETRY: Duration = Duration::from_secs(30);
 /// Upper bound on decoded RGBA pixel footprint tracked in RAM (~160 MiB).
 const MAX_BYTES: usize = 160 * 1024 * 1024;
 /// Upper bound on persistent on-disk encoded artwork cache (~256 MiB).
@@ -146,7 +148,8 @@ enum Slot {
     Empty,
     Loading,
     Ready(Box<Art>),
-    Missing,
+    /// The last load failed, at this time.
+    Missing(Instant),
 }
 
 #[derive(Default)]
@@ -265,7 +268,8 @@ impl ArtCache {
                 let needs_load = match entry.slot(tier) {
                     Slot::Empty => true,
                     Slot::Ready(a) => a.is_gone(),
-                    Slot::Loading | Slot::Missing => false,
+                    Slot::Missing(at) => at.elapsed() >= MISSING_RETRY,
+                    Slot::Loading => false,
                 };
                 if needs_load {
                     let before = entry.bytes();
@@ -315,7 +319,7 @@ impl ArtCache {
         {
             return false;
         }
-        let slot = decoded.map_or(Slot::Missing, |d| {
+        let slot = decoded.map_or(Slot::Missing(Instant::now()), |d| {
             let (palette, palette_computed) = match d.palette {
                 Some(p) => (p, true),
                 None => (Palette::default(), false),
@@ -386,13 +390,13 @@ impl ArtCache {
     pub fn clear_missing(&mut self) {
         let lru_entries = &mut self.lru_entries;
         self.map.retain(|_, entry| {
-            if matches!(entry.thumb, Slot::Missing) {
+            if matches!(entry.thumb, Slot::Missing(_)) {
                 entry.thumb = Slot::Empty;
             }
-            if matches!(entry.small, Slot::Missing) {
+            if matches!(entry.small, Slot::Missing(_)) {
                 entry.small = Slot::Empty;
             }
-            if matches!(entry.large, Slot::Missing) {
+            if matches!(entry.large, Slot::Missing(_)) {
                 entry.large = Slot::Empty;
             }
             if entry.is_all_empty() {
@@ -1723,6 +1727,13 @@ mod tests {
             !cache.claim("https://example.test/miss/{w}x{h}.jpg", SMALL),
             "a miss must not refetch on every claim"
         );
+        // The network may be back later.
+        let url = "https://example.test/later/{w}x{h}.jpg";
+        assert!(cache.claim(url, SMALL));
+        cache.finish(url.into(), SMALL, None);
+        cache.map.get_mut(url).unwrap().small =
+            Slot::Missing(std::time::Instant::now() - super::MISSING_RETRY);
+        assert!(cache.claim(url, SMALL));
         for i in 0..CAP {
             let tpl = format!("https://example.test/{i}/{{w}}x{{h}}.jpg");
             assert!(cache.claim(&tpl, SMALL));

@@ -1136,6 +1136,11 @@ impl HiddenDuplicates {
     }
 
     /// Clears all hidden rules and returns any stashed tracks for immediate restoration.
+    /// Drops the hidden songs themselves, which belong to one account. The rules stay.
+    pub fn forget_stashed(&mut self) {
+        self.stashed.clear();
+    }
+
     pub fn clear_and_take_stashed(&mut self) -> Vec<Track> {
         self.store.hidden_ids.clear();
         self.store.max_copies.clear();

@@ -73,7 +73,8 @@ const ALBUM_INCLUDE: &str = "tracks,artists,library";
 const ALBUM_SONG_INCLUDE: &str = "artists,composers,library";
 const PLAYLIST_INCLUDE: &str = "tracks,library";
 const PLAYLIST_SONG_INCLUDE: &str = "albums,artists,library";
-const MAX_PAGES: usize = 40;
+/// Enough for 100,000 songs, the most Apple keeps in one library.
+const MAX_PAGES: usize = 1000;
 const MAX_ATTEMPTS: u32 = 3;
 const RETRY_CAP: Duration = Duration::from_secs(30);
 /// How long a connection is kept open for the next request.
@@ -923,20 +924,18 @@ impl AppleMusic {
         f: impl FnMut(T) -> Option<U>,
     ) -> lyra_core::Result<Vec<U>> {
         let mut out = Vec::new();
-        self.collect_typed_paged(path, query, f, &mut |page, _raw_len| {
+        self.collect_typed_paged(path, query, f, &mut |page| {
             out.extend(page);
             true
         })?;
         Ok(out)
     }
 
-    /// Library songs from `offset`, by the page. Passes `(mapped_tracks, raw_row_count)` to
-    /// `on_page` so callers advancing `offset` count Apple's raw rows rather than post-filter items.
-    /// Stops when `on_page` returns `false`.
+    /// Library songs from `offset`, by the page. Stops when `on_page` returns `false`.
     fn library_songs_from(
         &self,
         offset: usize,
-        on_page: &mut dyn FnMut(Vec<Track>, usize) -> bool,
+        on_page: &mut dyn FnMut(Vec<Track>) -> bool,
     ) -> lyra_core::Result<()> {
         self.require_user()?;
         let offset = offset.to_string();
@@ -945,8 +944,7 @@ impl AppleMusic {
         let with_albums = ("include[library-songs]", "catalog,albums");
         // `LibrarySongs.Attributes` omits `dateAdded` on Apple's API, whereas the song's
         // parent `library-albums` relationship carries `dateAdded` and Apple Music Web's
-        // `sort=-dateAdded` orders the listing newest-added first (also keeping the newest
-        // tracks when a large library hits `MAX_PAGES`). Scoped `include[library-songs]`
+        // `sort=-dateAdded` orders the listing newest-added first. Scoped `include[library-songs]`
         // avoids expanding catalog albums for every row. Fall back on HTTP 400 so an API
         // restriction on `sort`/`fields` never blocks loading the Songs tab.
         let queries: [&[(&str, &str)]; 3] = [
@@ -966,9 +964,9 @@ impl AppleMusic {
                 "/v1/me/library/songs",
                 query,
                 map::into_track,
-                &mut |page, raw_len| {
+                &mut |page| {
                     delivered = true;
-                    on_page(page, raw_len)
+                    on_page(page)
                 },
             );
             match result {
@@ -994,13 +992,10 @@ impl AppleMusic {
         path: &str,
         query: &[(&str, &str)],
         mut f: impl FnMut(T) -> Option<U>,
-        on_page: &mut dyn FnMut(Vec<U>, usize) -> bool,
+        on_page: &mut dyn FnMut(Vec<U>) -> bool,
     ) -> lyra_core::Result<()> {
         let page: ApiPage<T> = self.get_query_typed(path, query)?;
-        let mut deliver = |data: Vec<T>| {
-            let raw_len = data.len();
-            on_page(data.into_iter().filter_map(&mut f).collect(), raw_len)
-        };
+        let mut deliver = |data: Vec<T>| on_page(data.into_iter().filter_map(&mut f).collect());
         if deliver(page.data)
             && let Some(next) = page.next
         {
@@ -1735,7 +1730,7 @@ impl Catalog for AppleMusic {
 
     fn library_songs(&self, offset: usize) -> lyra_core::Result<Vec<Track>> {
         let mut out = Vec::new();
-        self.library_songs_from(offset, &mut |page, _raw_len| {
+        self.library_songs_from(offset, &mut |page| {
             out.extend(page);
             true
         })?;
@@ -1746,21 +1741,7 @@ impl Catalog for AppleMusic {
         &self,
         on_page: &mut dyn FnMut(Vec<Track>) -> bool,
     ) -> lyra_core::Result<()> {
-        let mut offset = 0;
-        loop {
-            let (mut pages, mut raw_rows, mut wanted) = (0, 0, true);
-            self.library_songs_from(offset, &mut |page, raw_len| {
-                pages += 1;
-                raw_rows += raw_len;
-                wanted = on_page(page);
-                wanted
-            })?;
-            // Fewer pages than one request may follow means Apple has no more.
-            if !wanted || raw_rows == 0 || pages <= MAX_PAGES {
-                return Ok(());
-            }
-            offset += raw_rows;
-        }
+        self.library_songs_from(0, on_page)
     }
 
     fn recently_played(&self) -> lyra_core::Result<Vec<Item>> {
@@ -4020,6 +4001,34 @@ mod network_and_cache_tests {
         assert_eq!(server.count_matching("/v1/me/library/songs"), 4);
         client.library_songs_paged(&mut |_| false).unwrap();
         assert_eq!(server.count_matching("/v1/me/library/songs"), 5);
+    }
+
+    #[test]
+    fn a_library_of_more_than_4100_songs_loads_to_the_end() {
+        let server = FakeAmp::start(|_, path, _| {
+            let offset: usize = path
+                .split("offset=")
+                .nth(1)?
+                .split('&')
+                .next()?
+                .parse()
+                .ok()?;
+            let mut page = serde_json::json!({ "data": [{
+                "id": format!("i.{offset}"),
+                "type": "library-songs",
+                "attributes": {
+                    "name": "Song",
+                    "artistName": "Artist",
+                    "playParams": { "id": format!("i.{offset}"), "catalogId": offset.to_string() }
+                }
+            }] });
+            if offset < 4_900 {
+                page["next"] = format!("/v1/me/library/songs?offset={}", offset + 100).into();
+            }
+            Some((200, page.to_string()))
+        });
+        let client = test_client(&server.base, "us");
+        assert_eq!(client.library_songs(0).unwrap().len(), 50);
     }
 
     #[test]

@@ -282,6 +282,7 @@ impl Lyra {
     pub(super) fn start_current(&mut self, reason: EndReason) {
         self.queue_drag = None;
         self.finish_history(reason);
+        self.reopened_at = None;
         self.open_current_at(0);
     }
 
@@ -407,7 +408,7 @@ impl Lyra {
                 if moved {
                     self.progress.pin_seek(at);
                     let ms = at.max(0.0) as u64;
-                    self.spawn("seek", move |be| be.playback.seek(ms), |_, _| false);
+                    self.send_seek(ms);
                 }
                 if paused {
                     self.spawn("pause", |be| be.playback.pause(), |_, _| false);
@@ -501,6 +502,9 @@ impl Lyra {
                 } else {
                     self.start_current(EndReason::SkipForward);
                 }
+            }
+            PlayerState::Error if self.now.is_some() && !self.stream_hold() => {
+                self.open_current_at(self.progress.position_ms(self.clock).max(0.0) as u64);
             }
             PlayerState::Idle | PlayerState::Error => {
                 if self.stream_hold() {
@@ -656,11 +660,44 @@ impl Lyra {
         self.lyric_fill_ms = self.lyric_fill(ms, false).0;
         self.lyric_scroll_pending = true;
         let seek_to = ms as u64;
-        self.spawn("seek", move |be| be.playback.seek(seek_to), |_, _| false);
+        self.send_seek(seek_to);
         if resume_from_end {
             self.spawn("resume", |be| be.playback.resume(), |_, _| false);
         }
         self.sync_mpris();
+    }
+
+    /// A seek reopens the stream, which can fail like `play` does. Nothing else reports that.
+    fn send_seek(&mut self, ms: u64) {
+        self.seek_seq += 1;
+        let (play, seek) = (self.play_seq, self.seek_seq);
+        self.spawn(
+            "seek",
+            move |be| be.playback.seek(ms),
+            move |s, r| r.is_err_and(|e| s.seek_failed(play, seek, e)),
+        );
+    }
+
+    fn seek_failed(&mut self, play: u64, seek: u64, e: lyra_core::Error) -> bool {
+        if (play, seek) != (self.play_seq, self.seek_seq) {
+            return false;
+        }
+        log::warn!("seek failed: {e}");
+        self.note_session_error(&e);
+        self.progress.clear_seek_pin();
+        self.fail_playback(Some(e.to_string()))
+    }
+
+    /// Opens a song whose stream died again, where it stopped: its address expires during a long
+    /// pause, and an outage can outlast the download's retries. False if it just did that.
+    fn reopen_failed(&mut self, pos: f64) -> bool {
+        const PROGRESS_MS: f64 = 10_000.0;
+        if self.reopened_at.is_some_and(|at| pos < at + PROGRESS_MS) {
+            return false;
+        }
+        self.open_current_at(pos as u64);
+        self.reopened_at = Some(pos);
+        true
     }
 
     pub fn seek_by(&mut self, delta_ms: f64) {
@@ -782,6 +819,8 @@ impl Lyra {
         self.finish_history(EndReason::Stop);
         // Drop in-flight status and play callbacks so Stop cannot be undone by a late poll.
         self.play_seq += 1;
+        // An album or station that is still loading must not start either.
+        self.pending_play = None;
         self.last_transition_seq = None;
         self.end_mix();
         self.last_prefetched_ids.clear();
@@ -1238,8 +1277,11 @@ impl Lyra {
         // responses and the optimistic transport state must never count.
         changed |= self.tick_play_sinks(&st);
         let ended = st.state == PlayerState::Ended;
-        if st.state == PlayerState::Error
-            && self.status.state != PlayerState::Error
+        let failed = st.state == PlayerState::Error && self.status.state != PlayerState::Error;
+        if failed && self.reopen_failed(pos) {
+            return true;
+        }
+        if failed
             && self
                 .now
                 .as_ref()
@@ -1792,6 +1834,61 @@ mod tests {
         app.on_status(app.play_seq, Ok(ended(180_000)));
         assert_eq!(app.now.as_ref().unwrap().id, "a");
         assert_eq!(app.status.state, PlayerState::Paused);
+    }
+
+    fn polled(state: PlayerState, position_ms: u64) -> PlayerStatus {
+        PlayerStatus {
+            state,
+            position: Duration::from_millis(position_ms),
+            duration: Duration::from_secs(180),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_failed_seek_is_reported_and_play_resumes_there() {
+        let mut app = player();
+        app.play_tracks(vec![song("a", 180_000)], Start::Track(0));
+        app.defer_spawns = true;
+        app.seek_ms(60_000.0);
+        app.status.state = PlayerState::Loading;
+        // Only the newest seek counts.
+        let (play, seek) = (app.play_seq, app.seek_seq);
+        assert!(!app.seek_failed(play, seek - 1, lyra_core::Error::Network("down".into())));
+        assert_eq!(app.status.state, PlayerState::Loading);
+        assert!(app.seek_failed(play, seek, lyra_core::Error::Network("down".into())));
+        assert_eq!(app.status.state, PlayerState::Error);
+        assert!(app.toast.is_some());
+        app.toggle_play();
+        assert_eq!(app.status.state, PlayerState::Loading);
+        assert_eq!(app.status.position, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_stream_that_dies_mid_song_continues_where_it_stopped() {
+        let mut app = player();
+        app.play_tracks(vec![song("a", 180_000)], Start::Track(0));
+        app.on_status(app.play_seq, Ok(polled(PlayerState::Playing, 90_000)));
+        app.on_status(app.play_seq, Ok(polled(PlayerState::Error, 90_000)));
+        assert_eq!(app.status.state, PlayerState::Playing, "it was given up on");
+        assert_eq!(app.status.position, Duration::from_secs(90));
+        // Failing again at the same place is not repeated forever.
+        app.on_status(app.play_seq, Ok(polled(PlayerState::Error, 91_000)));
+        assert_eq!(app.status.state, PlayerState::Error);
+        app.toggle_play();
+        assert_eq!(app.status.state, PlayerState::Playing);
+        assert_eq!(app.status.position, Duration::from_secs(91));
+    }
+
+    #[test]
+    fn stop_also_cancels_an_album_that_is_still_loading() {
+        let mut app = player();
+        app.play_tracks(vec![song("a", 180_000)], Start::Track(0));
+        app.sync = false;
+        app.play_album("album-0", Start::Play);
+        assert!(app.pending_play.is_some());
+        app.stop_playback();
+        assert!(app.pending_play.is_none());
     }
 
     #[test]

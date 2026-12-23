@@ -198,8 +198,11 @@ impl Lyra {
         session.next_offset = session.next_offset.saturating_add(page.tracks.len());
         session.has_more = page.has_more && !page.tracks.is_empty();
         let tracks = crate::station::unseen(&self.queue.track_ids(), page.tracks);
+        // The last song ended, or was unavailable, before these arrived.
+        let waiting = self.status.state == lyra_core::PlayerState::Ended
+            && (self.now.is_none() || self.ended_handled);
         if tracks.is_empty() {
-            if self.status.state == lyra_core::PlayerState::Ended && self.now.is_none() {
+            if waiting {
                 self.maybe_refill_station();
             }
         } else {
@@ -209,7 +212,7 @@ impl Lyra {
                 8,
             );
             self.queue.append_station_tracks(tracks);
-            if self.status.state == lyra_core::PlayerState::Ended && self.now.is_none() {
+            if waiting {
                 self.next();
             } else {
                 self.prefetch();
@@ -327,6 +330,38 @@ mod tests {
         app.sync = true;
         app.apply_station_refill(generation, Ok(page("ready")));
         assert_eq!(app.now.as_ref().unwrap().id, "ready");
+    }
+
+    #[test]
+    fn late_station_refill_continues_after_the_last_song_ended() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.autoplay = false;
+        let page = |id: &str, has_more| StationTracks {
+            tracks: vec![lyra_core::Track {
+                id: id.into(),
+                duration_ms: 1000,
+                ..Default::default()
+            }],
+            has_more,
+        };
+        app.activate_station(Station::default(), page("last", true));
+        let session = app.queue.station_mut().unwrap();
+        session.loading = true;
+        let generation = session.generation;
+        app.on_status(
+            app.play_seq,
+            Ok(lyra_core::PlayerStatus {
+                state: lyra_core::PlayerState::Ended,
+                position: std::time::Duration::from_secs(1),
+                duration: std::time::Duration::from_secs(1),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(app.status.state, lyra_core::PlayerState::Ended);
+        app.apply_station_refill(generation, Ok(page("more", false)));
+        assert_eq!(app.now.as_ref().unwrap().id, "more");
+        assert_eq!(app.status.state, lyra_core::PlayerState::Playing);
     }
 
     #[test]

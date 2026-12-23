@@ -210,6 +210,10 @@ impl Lyra {
         match &page {
             Page::Home => self.home = Load::Idle,
             Page::Search => {
+                if matches!(self.genres, Load::Failed(_)) {
+                    self.genres = Load::Idle;
+                    self.load_genres();
+                }
                 self.results = Load::Idle;
                 self.search_now(true);
                 return;
@@ -219,6 +223,8 @@ impl Lyra {
             Page::Library(LibTab::Songs) => self.lib_songs = Load::Idle,
             Page::Library(LibTab::Downloaded) => self.downloads.collections = Load::Idle,
             Page::Library(LibTab::Playlists) => self.lib_playlists = Load::Idle,
+            // The list, or only the artist beside it.
+            Page::Library(LibTab::Artists) if load_kept(&self.lib_artists) => {}
             Page::Library(LibTab::Artists) => self.lib_artists = Load::Idle,
             Page::Library(LibTab::MadeForYou) => self.made_for_you = Load::Idle,
             Page::Album(id) => {
@@ -642,7 +648,12 @@ impl Lyra {
             Page::Search => self.load_genres(),
             Page::Genre(id) => self.load_genre(id),
             Page::Library(LibTab::Recent) => self.load_recent(),
-            Page::Library(LibTab::Artists) => self.load_library_artists(),
+            Page::Library(LibTab::Artists) => {
+                self.load_library_artists();
+                if let Some(id) = self.library_artist_id.clone() {
+                    self.load_library_artist(&id);
+                }
+            }
             Page::Library(LibTab::Albums) => self.load_library_albums(),
             Page::Library(LibTab::Songs) => self.load_library_songs(),
             Page::Library(LibTab::MadeForYou) => self.load_made_for_you(),
@@ -2534,6 +2545,29 @@ mod tests {
         // Navigating away resets expanded_shelf automatically.
         app.go(Page::Home);
         assert_eq!(app.expanded_shelf, None);
+    }
+
+    #[test]
+    fn try_again_loads_the_part_that_failed() {
+        let failed = || "offline".to_string();
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.go(Page::Library(LibTab::Artists));
+        let id = app.library_artist_id.clone().unwrap();
+        app.lib_artist_detail
+            .insert(id.clone(), Load::Failed(failed()));
+        app.retry_load();
+        assert!(app.lib_artist_detail[&id].ready().is_some());
+
+        app.go(Page::Search);
+        app.genres = Load::Failed(failed());
+        app.retry_load();
+        assert!(app.genres.ready().is_some());
+
+        app.go(Page::Browse);
+        app.browse = Load::Failed(failed());
+        app.go(Page::Browse);
+        assert!(app.browse.ready().is_some());
     }
 
     #[test]

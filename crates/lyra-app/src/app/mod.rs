@@ -437,6 +437,10 @@ pub struct Lyra {
     status_wake: bool,
     last_status: f64,
     ended_handled: bool,
+    /// Bumped by every seek, so only the newest one reports a failure.
+    seek_seq: u64,
+    /// Where the current song was last reopened after its stream died, in milliseconds.
+    reopened_at: Option<f64>,
     play_seq: u64,
     /// Baseline engine `PlayerStatus::transition_seq` observed for the active play
     /// (`None` until the first `Playing`/`Paused` poll establishes the engine's monotonic counter).
@@ -739,6 +743,8 @@ impl Lyra {
             status_wake: false,
             last_status: -1.0,
             ended_handled: false,
+            seek_seq: 0,
+            reopened_at: None,
             play_seq: 0,
             last_transition_seq: None,
             last_prefetched_ids: Vec::new(),
@@ -1334,9 +1340,8 @@ impl Lyra {
         self.fullscreen = false;
         self.sidebar_overlay = false;
         if page == self.page {
-            if page == Page::Home {
-                self.load_home();
-            }
+            // Loads again what failed. Anything loaded or loading stays.
+            self.ensure_page(&page);
             return;
         }
         self.note_search_in_use();

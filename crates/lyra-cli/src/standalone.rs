@@ -28,8 +28,6 @@ use crate::format::{
 };
 use crate::term::{Key, KeyReader, TerminalGuard, terminal_size, termination_signal};
 
-const MAX_LIBRARY_SONG_PAGES: usize = 20;
-
 /// Filtered search payload emitted by `search --json`.
 #[derive(Serialize)]
 struct SearchJsonOutput<'a> {
@@ -322,15 +320,12 @@ fn format_search_output(
 
 pub fn fetch_library_songs(catalog: &dyn Catalog) -> Result<Vec<Track>, String> {
     let mut all = Vec::new();
-    let mut offset = 0usize;
-    for _ in 0..MAX_LIBRARY_SONG_PAGES {
-        let page = catalog.library_songs(offset).map_err(format_core_err)?;
-        if page.is_empty() {
-            break;
-        }
-        offset += page.len();
-        all.extend(page);
-    }
+    catalog
+        .library_songs_paged(&mut |page| {
+            all.extend(page);
+            true
+        })
+        .map_err(format_core_err)?;
     Ok(all)
 }
 

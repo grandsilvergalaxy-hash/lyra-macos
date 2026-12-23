@@ -798,6 +798,11 @@ impl Lyra {
         self.startup.clear();
         self.catalog_gen = self.catalog_gen.wrapping_add(1);
         self.pending_play = None;
+        self.session_playlists.clear();
+        self.duplicates = None;
+        self.last_hidden_duplicates = None;
+        self.last_hidden_undo = None;
+        self.hidden_duplicates.forget_stashed();
         self.home = Load::Idle;
         self.browse = Load::Idle;
         self.genres = Load::Idle;
@@ -1551,5 +1556,20 @@ mod tests {
         stale_link(&mut app);
         assert_eq!(app.settings.account, AccountUi::SignedOut);
         assert!(!app.settings.creds.signed_in());
+    }
+
+    #[test]
+    fn signing_out_forgets_what_belongs_to_the_account() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.session_playlists = vec![lyra_core::Playlist {
+            id: "p.mine".into(),
+            ..Default::default()
+        }];
+        app.last_hidden_duplicates = Some(vec!["1".into()]);
+        app.sign_out();
+        assert!(app.last_hidden_duplicates.is_none());
+        let shown = app.lib_playlists.ready().unwrap();
+        assert!(shown.iter().all(|p| p.id != "p.mine"));
     }
 }
