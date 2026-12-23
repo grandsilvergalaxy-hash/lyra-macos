@@ -42,13 +42,6 @@ mod platform {
 
     const PLAYER_INTERFACE: &str = "org.mpris.MediaPlayer2.Player";
 
-    pub fn is_gui_running() -> bool {
-        let Ok(conn) = Connection::session() else {
-            return false;
-        };
-        name_has_owner(&conn, BUS_NAME).unwrap_or(false)
-    }
-
     fn name_has_owner(conn: &Connection, name: &str) -> Result<bool, String> {
         let dbus = Proxy::new(
             conn,
@@ -71,10 +64,38 @@ mod platform {
 
     #[derive(Clone)]
     pub struct RemoteClient {
-        conn: Connection,
+        player_proxy: Proxy<'static>,
+        control_proxy: Proxy<'static>,
     }
 
     impl RemoteClient {
+        fn build_from_conn(conn: &Connection) -> Result<Self, String> {
+            let player_proxy = zbus::blocking::proxy::Builder::<Proxy<'static>>::new(conn)
+                .destination(BUS_NAME)
+                .map_err(|e| e.to_string())?
+                .path(OBJECT_PATH)
+                .map_err(|e| e.to_string())?
+                .interface(PLAYER_INTERFACE)
+                .map_err(|e| e.to_string())?
+                .cache_properties(CacheProperties::No)
+                .build()
+                .map_err(|e| format!("failed to build MPRIS Player proxy: {e}"))?;
+            let control_proxy = zbus::blocking::proxy::Builder::<Proxy<'static>>::new(conn)
+                .destination(BUS_NAME)
+                .map_err(|e| e.to_string())?
+                .path(OBJECT_PATH)
+                .map_err(|e| e.to_string())?
+                .interface(CONTROL_INTERFACE)
+                .map_err(|e| e.to_string())?
+                .cache_properties(CacheProperties::No)
+                .build()
+                .map_err(|e| format!("failed to build {CONTROL_INTERFACE} proxy: {e}"))?;
+            Ok(Self {
+                player_proxy,
+                control_proxy,
+            })
+        }
+
         pub fn connect() -> Result<Self, String> {
             let conn = Connection::session()
                 .map_err(|e| format!("cannot connect to session D-Bus: {e}"))?;
@@ -84,43 +105,27 @@ mod platform {
                      Start Lyra or use `--standalone` / `--mock`."
                 ));
             }
-            Ok(Self { conn })
+            Self::build_from_conn(&conn)
         }
 
-        fn player_proxy(&self) -> Result<Proxy<'_>, String> {
-            zbus::blocking::proxy::Builder::<Proxy<'_>>::new(&self.conn)
-                .destination(BUS_NAME)
-                .map_err(|e| e.to_string())?
-                .path(OBJECT_PATH)
-                .map_err(|e| e.to_string())?
-                .interface(PLAYER_INTERFACE)
-                .map_err(|e| e.to_string())?
-                .cache_properties(CacheProperties::No)
-                .build()
-                .map_err(|e| format!("failed to build MPRIS Player proxy: {e}"))
-        }
-
-        fn control_proxy(&self) -> Result<Proxy<'_>, String> {
-            zbus::blocking::proxy::Builder::<Proxy<'_>>::new(&self.conn)
-                .destination(BUS_NAME)
-                .map_err(|e| e.to_string())?
-                .path(OBJECT_PATH)
-                .map_err(|e| e.to_string())?
-                .interface(CONTROL_INTERFACE)
-                .map_err(|e| e.to_string())?
-                .cache_properties(CacheProperties::No)
-                .build()
-                .map_err(|e| format!("failed to build {CONTROL_INTERFACE} proxy: {e}"))
+        /// Connects to a running Lyra GUI on the session bus in a single D-Bus handshake,
+        /// returning `None` if no session bus is reachable or Lyra is not running.
+        pub fn try_connect() -> Option<Self> {
+            let conn = Connection::session().ok()?;
+            if !name_has_owner(&conn, BUS_NAME).unwrap_or(false) {
+                return None;
+            }
+            Self::build_from_conn(&conn).ok()
         }
 
         pub fn play(&self) -> Result<(), String> {
-            self.player_proxy()?
+            self.player_proxy
                 .call::<_, _, ()>("Play", &())
                 .map_err(|e| format!("MPRIS Play failed: {e}"))
         }
 
         pub fn play_track(&self, track_id: &str) -> Result<(), String> {
-            self.control_proxy()?
+            self.control_proxy
                 .call::<_, _, ()>("PlayTrack", &(track_id,))
                 .map_err(|e| format!("{CONTROL_INTERFACE}.PlayTrack failed: {e}"))
         }
@@ -135,7 +140,7 @@ mod platform {
             let start_u32 = u32::try_from(start)
                 .map_err(|_| "selected track index exceeds D-Bus u32 limit".to_string())?;
             match self
-                .control_proxy()?
+                .control_proxy
                 .call::<_, _, ()>("PlayTracks", &(track_ids, start_u32))
             {
                 Ok(()) => Ok(()),
@@ -152,37 +157,37 @@ mod platform {
         }
 
         pub fn pause(&self) -> Result<(), String> {
-            self.player_proxy()?
+            self.player_proxy
                 .call::<_, _, ()>("Pause", &())
                 .map_err(|e| format!("MPRIS Pause failed: {e}"))
         }
 
         pub fn toggle(&self) -> Result<(), String> {
-            self.player_proxy()?
+            self.player_proxy
                 .call::<_, _, ()>("PlayPause", &())
                 .map_err(|e| format!("MPRIS PlayPause failed: {e}"))
         }
 
         pub fn next(&self) -> Result<(), String> {
-            self.player_proxy()?
+            self.player_proxy
                 .call::<_, _, ()>("Next", &())
                 .map_err(|e| format!("MPRIS Next failed: {e}"))
         }
 
         pub fn prev(&self) -> Result<(), String> {
-            self.player_proxy()?
+            self.player_proxy
                 .call::<_, _, ()>("Previous", &())
                 .map_err(|e| format!("MPRIS Previous failed: {e}"))
         }
 
         pub fn stop(&self) -> Result<(), String> {
-            self.player_proxy()?
+            self.player_proxy
                 .call::<_, _, ()>("Stop", &())
                 .map_err(|e| format!("MPRIS Stop failed: {e}"))
         }
 
         pub fn seek(&self, target: SeekTarget) -> Result<(), String> {
-            let proxy = self.player_proxy()?;
+            let proxy = &self.player_proxy;
             match target {
                 SeekTarget::RelativeMs(delta_ms) => {
                     let offset_us = delta_ms.saturating_mul(1_000);
@@ -213,8 +218,8 @@ mod platform {
         }
 
         pub fn volume(&self) -> Result<u8, String> {
-            let proxy = self.player_proxy()?;
-            let vol: f64 = proxy
+            let vol: f64 = self
+                .player_proxy
                 .get_property("Volume")
                 .map_err(|e| format!("failed to read MPRIS Volume: {e}"))?;
             Ok((vol.clamp(0.0, 1.0) * 100.0).round() as u8)
@@ -238,16 +243,14 @@ mod platform {
         }
 
         fn write_volume(&self, pct: u8) -> Result<(), String> {
-            let proxy = self.player_proxy()?;
             let val = f64::from(pct.min(100)) / 100.0;
-            proxy
+            self.player_proxy
                 .set_property("Volume", val)
                 .map_err(|e| format!("failed to set MPRIS Volume: {e}"))
         }
 
         pub fn status(&self) -> Result<ControlStatus, String> {
-            if let Ok(proxy) = self.control_proxy()
-                && let Ok(json) = proxy.call::<_, _, String>("StatusJson", &())
+            if let Ok(json) = self.control_proxy.call::<_, _, String>("StatusJson", &())
                 && let Ok(status) = serde_json::from_str::<ControlStatus>(&json)
             {
                 return Ok(status);
@@ -256,7 +259,7 @@ mod platform {
         }
 
         fn status_from_mpris(&self) -> Result<ControlStatus, String> {
-            let proxy = self.player_proxy()?;
+            let proxy = &self.player_proxy;
             let state: String = proxy
                 .get_property("PlaybackStatus")
                 .map_err(|e| format!("failed to read PlaybackStatus: {e}"))?;
@@ -324,8 +327,7 @@ mod platform {
         }
 
         pub fn queue(&self) -> Result<Vec<QueueEntry>, String> {
-            if let Ok(proxy) = self.control_proxy()
-                && let Ok(json) = proxy.call::<_, _, String>("QueueJson", &())
+            if let Ok(json) = self.control_proxy.call::<_, _, String>("QueueJson", &())
                 && let Ok(entries) = serde_json::from_str::<Vec<QueueEntry>>(&json)
             {
                 return Ok(entries);
@@ -352,16 +354,15 @@ mod platform {
 
     use crate::cli::{SeekTarget, VolumeTarget};
 
-    pub fn is_gui_running() -> bool {
-        false
-    }
-
     #[derive(Clone)]
     pub struct RemoteClient;
 
     impl RemoteClient {
         pub fn connect() -> Result<Self, String> {
             Err("D-Bus remote control is only available on Linux".to_string())
+        }
+        pub fn try_connect() -> Option<Self> {
+            None
         }
         pub fn play(&self) -> Result<(), String> {
             Err("D-Bus remote control is only available on Linux".to_string())
@@ -405,7 +406,7 @@ mod platform {
     }
 }
 
-pub use platform::{RemoteClient, is_gui_running};
+pub use platform::RemoteClient;
 
 impl RemoteControl for RemoteClient {
     fn play(&self) -> Result<(), String> {

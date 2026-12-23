@@ -167,20 +167,25 @@ fn open_desktop_app() -> i32 {
 }
 
 fn run_play_command(opts: GlobalOptions, target: Option<&str>) -> (i32, bool) {
-    let use_remote = match opts.mode {
-        ModeOverride::Remote => true,
-        ModeOverride::Standalone => false,
-        ModeOverride::Auto => !opts.mock && remote::is_gui_running(),
+    let remote_client = match opts.mode {
+        ModeOverride::Remote => match remote::RemoteClient::connect() {
+            Ok(client) => Some(client),
+            Err(err) => {
+                eprintln!("lyra-cli: {err}");
+                return (1, false);
+            }
+        },
+        ModeOverride::Standalone => None,
+        ModeOverride::Auto if !opts.mock => remote::RemoteClient::try_connect(),
+        ModeOverride::Auto => None,
     };
 
-    if use_remote {
+    if let Some(client) = remote_client {
         let cmd = Command::Play {
             target: target.map(str::to_string),
         };
         let catalog = target.map(|_| Standalone::new(false).catalog());
-        return match remote::RemoteClient::connect().and_then(|client| {
-            remote::run_remote_command(&client, catalog.as_deref(), &cmd, opts.json)
-        }) {
+        return match remote::run_remote_command(&client, catalog.as_deref(), &cmd, opts.json) {
             Ok(out) => {
                 write_stdout(&out);
                 (0, false)
@@ -237,15 +242,18 @@ fn run_transport_command(opts: GlobalOptions, command: &Command) -> (i32, bool) 
 }
 
 fn run_tui_command(opts: GlobalOptions) -> (i32, bool) {
-    let use_remote = match opts.mode {
-        ModeOverride::Remote => true,
-        ModeOverride::Standalone => false,
-        ModeOverride::Auto => !opts.mock && remote::is_gui_running(),
+    let remote_client = match opts.mode {
+        ModeOverride::Remote => match remote::RemoteClient::connect() {
+            Ok(client) => Some(client),
+            Err(err) => return (report(Err(err)), false),
+        },
+        ModeOverride::Standalone => None,
+        ModeOverride::Auto if !opts.mock => remote::RemoteClient::try_connect(),
+        ModeOverride::Auto => None,
     };
 
-    if use_remote {
-        let result = remote::RemoteClient::connect().and_then(|client| {
-            let terminal = enter_tui()?;
+    if let Some(client) = remote_client {
+        let result = enter_tui().and_then(|terminal| {
             let catalog = Standalone::new(false).catalog();
             tui::run_tui(
                 &terminal,

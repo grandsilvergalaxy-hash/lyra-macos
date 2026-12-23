@@ -942,32 +942,63 @@ impl TuiApp {
     }
 
     pub fn refresh_status(&mut self, backend: &mut dyn TuiBackend) {
+        let _ = self.refresh_status_diff(backend, 80);
+    }
+
+    /// Polls playback status (and queue on the Queue tab), returning `true` only when a
+    /// visible field, displayed second, progress-bar cell, error, notice, queue, or selection
+    /// changed so idle ticks trigger zero redundant redraws.
+    pub fn refresh_status_diff(&mut self, backend: &mut dyn TuiBackend, width: usize) -> bool {
+        let mut changed = false;
         match backend.status() {
             Ok(st) => {
+                if !status_visually_equal(&self.now_playing, &st, width) {
+                    changed = true;
+                }
                 self.now_playing = st;
-                if let Some(err) = backend.playback_error() {
-                    self.playback_error = Some(err.to_string());
+                let next_err: Option<String> = if let Some(err) = backend.playback_error() {
+                    Some(err.to_string())
                 } else if self.now_playing.state == "Error" {
-                    if self.playback_error.is_none() {
-                        self.playback_error = Some("Playback error".to_string());
-                    }
+                    Some(
+                        self.playback_error
+                            .clone()
+                            .unwrap_or_else(|| "Playback error".to_string()),
+                    )
                 } else if matches!(self.now_playing.state.as_str(), "Playing" | "Paused") {
-                    self.playback_error = None;
+                    None
+                } else {
+                    self.playback_error.clone()
+                };
+                if self.playback_error != next_err {
+                    self.playback_error = next_err;
+                    changed = true;
                 }
             }
             Err(e) => {
-                self.now_playing.state = "Error".to_string();
-                self.playback_error = Some(e.clone());
-                self.notice = Some(e);
+                if self.now_playing.state != "Error" {
+                    self.now_playing.state = "Error".to_string();
+                    changed = true;
+                }
+                if self.playback_error.as_deref() != Some(e.as_str()) {
+                    self.playback_error = Some(e.clone());
+                    changed = true;
+                }
+                if self.notice.as_deref() != Some(e.as_str()) {
+                    self.notice = Some(e);
+                    changed = true;
+                }
             }
         }
         if self.tab == TuiTab::Queue
             && self.detail.is_none()
             && let Ok(q) = backend.queue()
+            && q != self.queue
         {
             self.queue = q;
             self.clamp_selection();
+            changed = true;
         }
+        changed
     }
 
     pub fn current_len(&self) -> usize {
@@ -1621,9 +1652,9 @@ impl TuiApp {
         let divider: String = "─".repeat(w);
         let _ = writeln!(out, "\x1b[2K\x1b[2m{divider}\x1b[0m");
 
-        // ── Body rows ────────────────────────────────────────────────────────
-        let lines = self.body_rows(w);
-        if lines.is_empty() {
+        // ── Body rows (viewport slice only) ──────────────────────────────────
+        let total_rows = self.current_len();
+        if total_rows == 0 {
             let (empty_msg, empty_color) = if self.tab == TuiTab::Search
                 && self.detail.is_none()
                 && let Some(err) = &self.search_error
@@ -1655,8 +1686,11 @@ impl TuiApp {
                 out.push_str("\x1b[2K\n");
             }
         } else {
-            let end = (self.scroll + list_rows).min(lines.len());
-            for (idx, line) in lines.iter().enumerate().take(end).skip(self.scroll) {
+            let start = self.scroll.min(total_rows);
+            let end = (start + list_rows).min(total_rows);
+            let visible = self.body_rows_range(w, start, end);
+            for (offset, line) in visible.iter().enumerate() {
+                let idx = start + offset;
                 let padded = pad_column(line, w);
                 if idx == self.selected {
                     let _ = writeln!(out, "\x1b[2K\x1b[7m{padded}\x1b[0m");
@@ -1664,7 +1698,7 @@ impl TuiApp {
                     let _ = writeln!(out, "\x1b[2K{padded}");
                 }
             }
-            for _ in (end - self.scroll)..list_rows {
+            for _ in visible.len()..list_rows {
                 out.push_str("\x1b[2K\n");
             }
         }
@@ -1757,39 +1791,45 @@ impl TuiApp {
         }
     }
 
-    fn body_rows(&self, width: usize) -> Vec<String> {
+    fn body_rows_range(&self, width: usize, start: usize, end: usize) -> Vec<String> {
+        if start >= end {
+            return Vec::new();
+        }
         let active_id = self.now_playing.track_id.as_deref();
         if let Some(detail) = &self.detail {
             let tracks = match detail {
                 DetailView::Album { tracks, .. } | DetailView::Playlist { tracks, .. } => tracks,
             };
-            return format_track_rows(tracks, active_id, width);
+            let end = end.min(tracks.len());
+            return format_track_rows(&tracks[start..end], start, active_id, width);
         }
 
         match self.tab {
             TuiTab::Songs => self
                 .songs
                 .as_deref()
-                .map(|t| format_track_rows(t, active_id, width))
+                .map(|t| format_track_rows(&t[start..end.min(t.len())], start, active_id, width))
                 .unwrap_or_default(),
             TuiTab::Favorites => self
                 .favorites
                 .as_deref()
-                .map(|t| format_track_rows(t, active_id, width))
+                .map(|t| format_track_rows(&t[start..end.min(t.len())], start, active_id, width))
                 .unwrap_or_default(),
             TuiTab::Albums => self
                 .albums
                 .as_deref()
                 .map(|albums| {
-                    albums
+                    let end = end.min(albums.len());
+                    let title_w = width.saturating_sub(36).max(16);
+                    albums[start..end]
                         .iter()
                         .enumerate()
-                        .map(|(i, a)| {
+                        .map(|(offset, a)| {
+                            let i = start + offset;
                             let year = a
                                 .release_year
                                 .map(|y| y.to_string())
                                 .unwrap_or_else(|| "    ".to_string());
-                            let title_w = width.saturating_sub(36).max(16);
                             format!(
                                 " {:>3}. {}  {}  {}",
                                 i + 1,
@@ -1805,11 +1845,13 @@ impl TuiApp {
                 .playlists
                 .as_deref()
                 .map(|playlists| {
-                    playlists
+                    let end = end.min(playlists.len());
+                    let title_w = width.saturating_sub(32).max(16);
+                    playlists[start..end]
                         .iter()
                         .enumerate()
-                        .map(|(i, p)| {
-                            let title_w = width.saturating_sub(32).max(16);
+                        .map(|(offset, p)| {
+                            let i = start + offset;
                             format!(
                                 " {:>3}. {}  {}",
                                 i + 1,
@@ -1820,29 +1862,32 @@ impl TuiApp {
                         .collect()
                 })
                 .unwrap_or_default(),
-            TuiTab::Queue => self
-                .queue
-                .iter()
-                .enumerate()
-                .map(|(i, entry)| {
-                    let marker = if entry.current { "▶" } else { " " };
-                    let dur = format_duration_ms(entry.duration_ms);
-                    let title_w = width.saturating_sub(36).max(14);
-                    format!(
-                        " {marker} {:>2}. {}  {}  {:>5}",
-                        i + 1,
-                        pad_column(&sanitize_terminal(&entry.title), title_w),
-                        pad_column(&sanitize_terminal(&entry.artist), 18),
-                        dur
-                    )
-                })
-                .collect(),
-            TuiTab::Search => self
-                .search_rows
-                .iter()
-                .map(|row| {
-                    let title_w = width.saturating_sub(40).max(14);
-                    match row {
+            TuiTab::Queue => {
+                let end = end.min(self.queue.len());
+                let title_w = width.saturating_sub(36).max(14);
+                self.queue[start..end]
+                    .iter()
+                    .enumerate()
+                    .map(|(offset, entry)| {
+                        let i = start + offset;
+                        let marker = if entry.current { "▶" } else { " " };
+                        let dur = format_duration_ms(entry.duration_ms);
+                        format!(
+                            " {marker} {:>2}. {}  {}  {:>5}",
+                            i + 1,
+                            pad_column(&sanitize_terminal(&entry.title), title_w),
+                            pad_column(&sanitize_terminal(&entry.artist), 18),
+                            dur
+                        )
+                    })
+                    .collect()
+            }
+            TuiTab::Search => {
+                let end = end.min(self.search_rows.len());
+                let title_w = width.saturating_sub(40).max(14);
+                self.search_rows[start..end]
+                    .iter()
+                    .map(|row| match row {
                         SearchRow::Track(t) => {
                             let dur = format_duration_ms(t.duration_ms);
                             format!(
@@ -1868,14 +1913,56 @@ impl TuiApp {
                                 pad_column(&sanitize_terminal(&p.curator), 24)
                             )
                         }
-                    }
-                })
-                .collect(),
+                    })
+                    .collect()
+            }
         }
     }
 }
 
-fn format_track_rows(tracks: &[Track], active_id: Option<&str>, width: usize) -> Vec<String> {
+fn progress_bar_width(position_ms: u64, duration_ms: u64, width: usize) -> usize {
+    let w = width.max(40);
+    let time_len =
+        format_duration_ms(position_ms).len() + format_duration_ms(duration_ms).len() + 5;
+    w.saturating_sub(time_len + 4).max(8)
+}
+
+fn progress_bar_filled(position_ms: u64, duration_ms: u64, bar_w: usize) -> usize {
+    if bar_w == 0 || duration_ms == 0 {
+        return 0;
+    }
+    let clamped = position_ms.min(duration_ms);
+    (((clamped as u128 * bar_w as u128) / duration_ms as u128) as usize).min(bar_w)
+}
+
+fn status_visually_equal(a: &ControlStatus, b: &ControlStatus, width: usize) -> bool {
+    let vol_a = (a.volume.clamp(0.0, 1.0) * 100.0).round() as u8;
+    let vol_b = (b.volume.clamp(0.0, 1.0) * 100.0).round() as u8;
+    let q_a = a.quality.as_ref().map(|q| q.label.as_str());
+    let q_b = b.quality.as_ref().map(|q| q.label.as_str());
+    if a.state != b.state
+        || a.track_id != b.track_id
+        || a.title != b.title
+        || a.artist != b.artist
+        || a.album != b.album
+        || vol_a != vol_b
+        || q_a != q_b
+        || (a.position_ms / 1_000) != (b.position_ms / 1_000)
+        || (a.duration_ms / 1_000) != (b.duration_ms / 1_000)
+    {
+        return false;
+    }
+    let bar_w = progress_bar_width(a.position_ms, a.duration_ms, width);
+    progress_bar_filled(a.position_ms, a.duration_ms, bar_w)
+        == progress_bar_filled(b.position_ms, b.duration_ms, bar_w)
+}
+
+fn format_track_rows(
+    tracks: &[Track],
+    start_index: usize,
+    active_id: Option<&str>,
+    width: usize,
+) -> Vec<String> {
     // Marker and number (7), three gaps (6), artist, album and duration (5) share the row.
     let title_w = width.saturating_sub(52).max(14);
     let artist_w = 18;
@@ -1883,7 +1970,8 @@ fn format_track_rows(tracks: &[Track], active_id: Option<&str>, width: usize) ->
     tracks
         .iter()
         .enumerate()
-        .map(|(i, t)| {
+        .map(|(offset, t)| {
+            let i = start_index + offset;
             let marker = if active_id == Some(t.id.as_str()) {
                 "▶"
             } else if !t.playable() {
@@ -1936,25 +2024,24 @@ pub fn run_tui(
 
     let mut reader = KeyReader::new();
     let mut last_revision = None;
-    let mut last_size = (0usize, 0usize);
+    let mut size = terminal_size();
     let mut needs_draw = true;
 
     let result = loop {
         if termination_signal().is_some() {
             break Ok(());
         }
-        let size = terminal_size();
-        if size != last_size {
-            last_size = size;
+
+        let now_size = terminal_size();
+        if now_size != size {
+            size = now_size;
             needs_draw = true;
         }
-
         needs_draw |= app.poll_loads(&mut backend);
         let revision = Some(backend.revision());
         if revision != last_revision {
             last_revision = revision;
-            app.refresh_status(&mut backend);
-            needs_draw = true;
+            needs_draw |= app.refresh_status_diff(&mut backend, size.0);
         }
 
         if needs_draw {
@@ -2614,5 +2701,34 @@ mod tests {
         assert!(!plain.contains('\0'));
         assert!(plain.contains("Track2J"));
         assert!(plain.contains("BadArtist"));
+    }
+
+    #[test]
+    fn tui_viewport_rendering_and_status_diff_skip_idle_redraws() {
+        let mut backend = mock_backend();
+        let mut app = TuiApp::new(backend.mode_label());
+        app.init(&mut backend);
+
+        // Idle status poll returns false (no redundant redraw).
+        assert!(!app.refresh_status_diff(&mut backend, 100));
+
+        // Large 5,000-track library renders only the visible viewport slice with exact numbering.
+        app.songs = Some(
+            (0..5_000)
+                .map(|i| Track {
+                    id: format!("t-{i}"),
+                    title: format!("Track {i}"),
+                    artist: "Artist".into(),
+                    album: "Album".into(),
+                    duration_ms: 180_000,
+                    ..Track::default()
+                })
+                .collect(),
+        );
+        app.handle_key(Key::Char('G'), &mut backend);
+        let bottom = strip_ansi(&app.render_frame(100, 20));
+        assert_eq!(bottom.lines().count(), 20);
+        assert!(bottom.contains("5000. Track 4999"));
+        assert!(!bottom.contains("Track 0 "));
     }
 }
