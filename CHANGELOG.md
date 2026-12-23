@@ -7,6 +7,18 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-23
+
+### Changed
+- Lyra uses much less of the processor and graphics card while music plays. In a test on Intel graphics, Home went from about 120 redraws a second to 4, and full-screen lyrics needed about 40% less graphics work.
+- Covers fade from one song to the next, and menus, dialogs, tabs and messages open and close with short animations. With reduced motion on, they switch at once.
+- Lyra refreshes the open tab first at startup and builds only the artists you can see, so large libraries open and scroll with less work.
+- The terminal player draws only the rows on screen, and only when something changed.
+
+### Fixed
+- Songs start quickly after your internet drops for a moment, your Wi-Fi switches networks or your computer sleeps. Lyra used to wait up to 12 seconds on each connection that had died.
+- A connection that died no longer counts as a slow network, which made the next songs start in lower quality.
+
 ## [0.6.2] - 2026-12-23
 
 ### Added
