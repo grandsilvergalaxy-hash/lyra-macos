@@ -79,7 +79,7 @@ pub(super) fn page(s: &Lyra, w: f32, own_frame: bool, t: Theme) -> El {
                 .child(rise(desktop_card(s, own_frame, t), 5))
                 .child(rise(search_card(s, t), 6))
                 .child(rise(super::scrobble::card(s, inner_w, t), 7))
-                .child(rise(update_card(s, t), 8)),
+                .child_opt(s.supports_updates().then(|| rise(update_card(s, t), 8))),
         )
 }
 
@@ -1620,24 +1620,34 @@ fn musickit_account_card(s: &Lyra, t: Theme) -> El {
     c = c.child(kit::divider_subtle(t));
     c = c.child(toggle_row_badge(
         "musicapp-catalog-switch",
-        "Experimental catalog playback (Music.app)",
+        "Catalog search (iTunes API)",
         Some(kit::beta_badge("musicapp-beta", t)),
-        "Opt-in hybrid mode: searches public iTunes Search/Lookup APIs and controls macOS Music.app in the background for non-library album tracks (~7–9s verified track selection, app-specific volume). Requires macOS Automation permission. Library tracks stay on MusicKit. Catalog playlists and custom multi-song queues are not supported.",
+        "Searches the public iTunes Search/Lookup APIs and plays non-library catalog tracks natively inside MusicKit (ApplicationMusicPlayer) with multi-song queues, no Music.app launch, no Automation permission, and zero library changes. Requires an active Apple Music subscription.",
         s.musicapp_catalog,
         t,
         Lyra::toggle_musicapp_catalog,
     ));
+    if s.musicapp_catalog {
+        c = c.child(toggle_row(
+            "musicapp-fallback-switch",
+            "Use Music.app fallback for catalog playback (EQ & app volume)",
+            "Optional: routes non-library catalog tracks through macOS Music.app (~7–9s album-context selection) so you can use Music.app's native EQ presets, Manual 10-band EQ, and per-app volume. Requires Automation permission. Custom multi-song catalog queues are unsupported while enabled.",
+            s.musicapp_playback_fallback,
+            t,
+            Lyra::toggle_musicapp_playback_fallback,
+        ));
+    }
     c = c.child(
         col()
             .gap(4.0)
             .pt(4.0)
             .child(kit::label_wrap(
-                "Available on macOS (default MusicKit, no developer token): MusicKit authorization, subscription status, Library browsing (Songs, Albums, Artists, Playlists), and full-song playback of library tracks via ApplicationMusicPlayer.",
+                "Available on macOS (no developer token): MusicKit authorization, subscription status, Library browsing (Songs, Albums, Artists, Playlists), full-song playback of library tracks, and (with Catalog search enabled) direct full-song playback and multi-song queues of non-library catalog tracks via ApplicationMusicPlayer.",
                 theme::SMALL,
                 t.text2,
             ))
             .child(kit::label_wrap(
-                "Unavailable without a paid Apple Developer MusicKit token: Home, New, Radio, synced Lyrics, catalog playlists (order unverified), custom multi-song catalog queues, and Add to Library.",
+                "Unavailable without a paid Apple Developer MusicKit token: Home, New, Radio, synced Lyrics, catalog playlists, and Add to Library. Public iTunes metadata does not include Apple Music audioVariants (Lossless/Atmos) flags.",
                 theme::SMALL,
                 t.text3,
             ))
@@ -2241,5 +2251,23 @@ mod tests {
         rt.click("offline-mode-switch");
         rt.frame(0.2);
         assert!(!rt.state.offline_mode);
+    }
+
+    #[test]
+    fn update_card_matches_platform_support() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.go(Page::Settings);
+        let mut rt = Runtime::new(app, crate::ui::view, (1280.0, 2400.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.5);
+
+        let present = rt.presented("update").is_some();
+        assert_eq!(present, rt.state.supports_updates());
+        if !rt.state.supports_updates() {
+            assert!(rt.presented("update-check").is_none());
+            assert!(rt.presented("update-auto-switch").is_none());
+        }
     }
 }

@@ -35,8 +35,15 @@ pub struct UpdateState {
 }
 
 impl Lyra {
+    /// Whether in-app software updates are available on this platform.
+    ///
+    /// Currently backed only by the upstream Linux release updater, which is disabled on macOS.
+    pub fn supports_updates(&self) -> bool {
+        update::UPSTREAM_UPDATES_SUPPORTED
+    }
+
     fn updates_enabled(&self) -> bool {
-        !self.sync && !self.be.mock
+        self.supports_updates() && !self.sync && !self.be.mock
     }
 
     pub(super) fn boot_updates(&mut self) {
@@ -76,6 +83,9 @@ impl Lyra {
     /// Asks GitHub for the latest release. Does nothing while a check or install runs. An
     /// automatic check that fails stays quiet; a `manual` one shows why.
     fn check_updates(&mut self, manual: bool) {
+        if !self.supports_updates() {
+            return;
+        }
         if self.offline_mode {
             if manual {
                 self.update.ui =
@@ -130,6 +140,9 @@ impl Lyra {
     }
 
     pub fn install_update(&mut self) {
+        if !self.supports_updates() {
+            return;
+        }
         if self.offline_mode {
             self.update.ui = UpdateUi::Failed("Turn off Offline Mode to install updates.".into());
             return;
@@ -159,6 +172,9 @@ impl Lyra {
 
     /// Starts the installed release and quits this one.
     pub fn restart_for_update(&mut self, tx: &mut Tx) {
+        if !self.supports_updates() {
+            return;
+        }
         match update::start_updated(&self.update.install) {
             Ok(()) => tx.quit(),
             Err(msg) => self.update.ui = UpdateUi::Failed(msg),
@@ -166,6 +182,9 @@ impl Lyra {
     }
 
     pub fn toggle_auto_update_check(&mut self) {
+        if !self.supports_updates() {
+            return;
+        }
         self.auto_update_check = !self.auto_update_check;
         if self.auto_update_check && matches!(self.update.ui, UpdateUi::Idle) {
             self.check_updates(false);
@@ -175,6 +194,9 @@ impl Lyra {
 
     /// Redraws the download progress and runs the periodic check.
     pub fn tick_updates(&mut self, tx: &mut Tx) -> bool {
+        if !self.supports_updates() {
+            return false;
+        }
         if let UpdateUi::Installing(..) = self.update.ui {
             tx.wake_after(Duration::from_millis(200));
             return true;
@@ -189,5 +211,54 @@ impl Lyra {
             return true;
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::prefs::Saved;
+    use crate::backend::Backend;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn upstream_updater_is_completely_disabled_on_macos() {
+        assert!(!update::UPSTREAM_UPDATES_SUPPORTED);
+        assert_eq!(Install::detect(), Install::Unmanaged);
+        assert!(update::check().is_err());
+        let rel = Release::preview("9.9.9");
+        let progress = crate::setup::Progress::default();
+        assert!(update::apply(&rel, &Install::AppImage("/tmp/Lyra.AppImage".into()), &progress).is_err());
+        assert!(update::start_updated(&Install::AppImage("/tmp/Lyra.AppImage".into())).is_err());
+
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = false;
+        app.auto_update_check = true;
+        assert!(!app.supports_updates());
+        assert!(!app.updates_enabled());
+
+        app.boot_updates();
+        assert!(matches!(app.update.ui, UpdateUi::Idle));
+        assert_eq!(app.update.next_check, 0.0);
+        assert!(app.toast.is_none());
+
+        app.check_for_updates();
+        assert!(matches!(app.update.ui, UpdateUi::Idle));
+
+        app.offline_mode = true;
+        app.check_for_updates();
+        assert!(matches!(app.update.ui, UpdateUi::Idle));
+        app.offline_mode = false;
+
+        let initial_auto = app.auto_update_check;
+        app.toggle_auto_update_check();
+        assert_eq!(app.auto_update_check, initial_auto);
+        assert!(matches!(app.update.ui, UpdateUi::Idle));
+
+        app.update.install = Install::AppImage("/tmp/Lyra.AppImage".into());
+        app.update.ui = UpdateUi::Available(rel);
+        app.install_update();
+        assert!(matches!(app.update.ui, UpdateUi::Available(_)));
+        assert!(app.toast.is_none());
     }
 }

@@ -22,10 +22,10 @@ use lyra_audio::{
     QueueHandle,
 };
 use lyra_core::{
-    AudioOutputDevice, Blend, Credentials, DrmAccount, DrmAuthStep, EqualizerSettings, Error,
-    LosslessStatus, LoudnessSettings, OutputKind, Playback, PlaybackPref, PlayerState,
-    PlayerStatus, QualityPref, Result, SingAlongSettings, SpatialMode, StreamQuality, Track,
-    TransitionMode,
+    AudioOutputDevice, BackendCapabilities, Blend, Credentials, DrmAccount, DrmAuthStep,
+    EqualizerSettings, Error, LosslessStatus, LoudnessSettings, OutputKind, Playback, PlaybackPref,
+    PlayerState, PlayerStatus, QualityPref, Result, SingAlongSettings, SpatialMode, StreamQuality,
+    Track, TransitionMode,
 };
 use lyra_fairplay::{Account, Decryptor, FairPlay, Paths};
 use lyra_stream::{
@@ -2333,6 +2333,10 @@ impl NativePlayback {
 }
 
 impl Playback for NativePlayback {
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities::full()
+    }
+
     fn play(&self, track: &Track, pref: PlaybackPref, start_ms: u64) -> Result<StreamQuality> {
         self.play_with_lookup(track, pref, start_ms, Resolver::lookup_pref)
     }

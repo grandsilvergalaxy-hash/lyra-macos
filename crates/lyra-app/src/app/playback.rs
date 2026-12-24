@@ -170,7 +170,7 @@ impl Lyra {
             return;
         }
         #[cfg(target_os = "macos")]
-        if self.musicapp_catalog && !self.be.mock {
+        if self.musicapp_catalog && self.musicapp_playback_fallback && !self.be.mock {
             let mut itunes_albums = std::collections::HashSet::new();
             for tr in self
                 .queue
@@ -363,6 +363,9 @@ impl Lyra {
         self.last_prefetched_ids.clear();
         self.status_failures = 0;
         self.ended_handled = false;
+        let prev_state = self.status.state;
+        let prev_id = self.now.as_ref().map(|t| t.id.clone());
+        let _ = (prev_state, prev_id);
         self.status = PlayerStatus {
             state: PlayerState::Loading,
             position: Duration::from_millis(start_ms),
@@ -378,12 +381,18 @@ impl Lyra {
         self.lyric_was_held = false;
         self.lyric_scroll_pending = true;
         self.now = Some(track.clone());
+        // Cancel any in-flight Music.app selection immediately (lock-free) before spawning.
+        self.be.cancel_pending_play();
         let playing = track.clone();
         let volume = (self.volume * 100.0).round() as u8;
         self.spawn(
             "play",
             move |be| {
-                let _ = be.playback.set_volume(volume);
+                // Only send volume ahead of play() for native per-app backends; MusicKit
+                // rejects it and Music.app manages/restores its own volume during selection.
+                if be.capabilities().per_app_volume && !playing.id.starts_with("itunes:") {
+                    let _ = be.playback.set_volume(volume);
+                }
                 be.playback.play(&playing, pref, start_ms)
             },
             move |s, r| s.finish_play(seq, start_ms, r),
@@ -537,21 +546,65 @@ impl Lyra {
         )
     }
 
+    pub(super) fn pause_playback(&mut self) {
+        self.transport_seq += 1;
+        let (play, tr) = (self.play_seq, self.transport_seq);
+        self.set_transport_running(false);
+        self.spawn(
+            "pause",
+            |be| be.playback.pause(),
+            move |s, r| s.finish_transport_cmd(play, tr, false, r),
+        );
+    }
+
+    pub(super) fn resume_playback(&mut self) {
+        self.transport_seq += 1;
+        let (play, tr) = (self.play_seq, self.transport_seq);
+        self.status.disconnected_output = None;
+        self.set_transport_running(true);
+        self.spawn(
+            "resume",
+            |be| be.playback.resume(),
+            move |s, r| s.finish_transport_cmd(play, tr, true, r),
+        );
+        if let Some(track) = self.now.clone() {
+            self.lastfm_now_playing(&track);
+        }
+    }
+
+    fn finish_transport_cmd(
+        &mut self,
+        play: u64,
+        tr: u64,
+        want_playing: bool,
+        result: lyra_core::Result<()>,
+    ) -> bool {
+        if (play, tr) != (self.play_seq, self.transport_seq) {
+            return false;
+        }
+        if let Err(err) = result {
+            self.status_wake = true;
+            log::warn!(
+                "{} failed: {err}",
+                if want_playing { "resume" } else { "pause" }
+            );
+            // Revert optimistic UI state immediately; the follow-up status poll
+            // reconciles with whatever state the backend actually settled on.
+            self.set_transport_running(!want_playing);
+            self.show_error_toast(err.to_string());
+            return true;
+        }
+        if cfg!(target_os = "macos") && !self.be.mock {
+            self.status_wake = true;
+            return true;
+        }
+        false
+    }
+
     pub fn toggle_play(&mut self) {
         match self.status.state {
-            PlayerState::Playing | PlayerState::Loading => {
-                self.set_transport_running(false);
-                self.spawn("pause", |be| be.playback.pause(), |_, _| false);
-            }
-            PlayerState::Paused => {
-                self.status.disconnected_output = None;
-                self.last_status = self.clock;
-                self.set_transport_running(true);
-                self.spawn("resume", |be| be.playback.resume(), |_, _| false);
-                if let Some(track) = self.now.clone() {
-                    self.lastfm_now_playing(&track);
-                }
-            }
+            PlayerState::Playing | PlayerState::Loading => self.pause_playback(),
+            PlayerState::Paused => self.resume_playback(),
             PlayerState::Ended => {
                 let pos = self.progress.position_ms(self.clock);
                 let d = self.progress.duration_ms();
@@ -868,7 +921,7 @@ impl Lyra {
     }
 
     pub fn set_volume(&mut self, v: f32) {
-        if cfg!(target_os = "macos") && !self.be.mock && !self.be.musicapp_playback_active() {
+        if !self.be.capabilities().per_app_volume {
             return;
         }
         self.volume = v.clamp(0.0, 1.0);
@@ -883,6 +936,8 @@ impl Lyra {
 
     pub fn stop_playback(&mut self) {
         self.finish_history(EndReason::Stop);
+        // Cancel any in-flight Music.app selection immediately (lock-free).
+        self.be.cancel_pending_play();
         // Drop in-flight status and play callbacks so Stop cannot be undone by a late poll.
         self.play_seq += 1;
         // An album or station that is still loading must not start either.
@@ -999,8 +1054,20 @@ impl Lyra {
         if self.now.is_some() {
             let playing = self.status.state == PlayerState::Playing;
             let loading = self.status.state == PlayerState::Loading;
-            let poll_active = playing || loading;
-            let interval = if loading || self.be.mock { 0.25 } else { 1.0 };
+            // On real macOS backends (MusicKit / Music.app), external changes from
+            // Control Center, AirPods, or Music.app can happen while paused without
+            // pushing events to Lyra. Keep a low-frequency poll only on macOS real mode.
+            let paused_poll = cfg!(target_os = "macos")
+                && !self.be.mock
+                && self.status.state == PlayerState::Paused;
+            let poll_active = playing || loading || paused_poll;
+            let interval = if loading || self.be.mock {
+                0.25
+            } else if paused_poll {
+                2.0
+            } else {
+                1.0
+            };
             let poll_due = self.status_wake || (poll_active && t - self.last_status >= interval);
             if poll_due && !self.sync && !self.status_in_flight {
                 self.poll_status(t);
@@ -1053,9 +1120,13 @@ impl Lyra {
     }
 
     fn playing_wake(&self, t: f64, interval: f64) -> Option<Duration> {
+        let paused_poll = cfg!(target_os = "macos")
+            && !self.be.mock
+            && self.status.state == PlayerState::Paused;
         let playing = match self.status.state {
             PlayerState::Playing => true,
             PlayerState::Loading => false,
+            PlayerState::Paused if paused_poll => false,
             _ => return None,
         };
         let status = (!self.sync)
@@ -1102,6 +1173,11 @@ impl Lyra {
     /// Handles a seamless backend-initiated transition (gapless, crossfade, or AutoMix)
     /// when `status.transition_seq` advances or `status.track_id` flips without ending the stream.
     fn maybe_accept_seamless_transition(&mut self, st: &PlayerStatus) -> TransitionOutcome {
+        // Never interpret a backend snapshot while a new `play()` request is still opening:
+        // backends like MusicKit can momentarily report the previous track before swapping.
+        if self.status.state == PlayerState::Loading {
+            return TransitionOutcome::None;
+        }
         if !matches!(st.state, PlayerState::Playing | PlayerState::Paused) {
             return TransitionOutcome::None;
         }
@@ -1292,9 +1368,23 @@ impl Lyra {
                 return self.fail_playback(None);
             }
         };
-        // A session still opening reports Idle; keep showing Loading until play() answers.
-        if self.status.state == PlayerState::Loading && st.state == PlayerState::Idle {
-            return false;
+        // A session still opening can briefly report Idle, Ended (stopped between queue swaps),
+        // Paused (ApplicationMusicPlayer reports .paused during prepareToPlay and briefly after
+        // play() returns), or the previous track's ID; keep showing Loading until play() answers
+        // so finish_play() never mistakes a transitional .paused for a user pause and calls pause().
+        if self.status.state == PlayerState::Loading {
+            if matches!(
+                st.state,
+                PlayerState::Idle | PlayerState::Ended | PlayerState::Paused
+            ) {
+                return false;
+            }
+            if let (Some(req_id), Some(got_id)) =
+                (self.now.as_ref().map(|t| t.id.as_str()), st.track_id.as_deref())
+                && got_id != req_id
+            {
+                return false;
+            }
         }
         let pos = st.position.as_millis() as f64;
         // A poll that left before a seek (often an Ended at the old end) must not snap the
@@ -2718,5 +2808,150 @@ mod tests {
             spy.stop_calls.load(std::sync::atomic::Ordering::SeqCst),
             stops_before + 1
         );
+    }
+
+    #[test]
+    fn rapid_next_and_paused_seek_and_transport_error_rollback() {
+        let mut app = player();
+        let tracks = vec![
+            Track { id: "t1".into(), title: "One".into(), duration_ms: 180_000, ..Default::default() },
+            Track { id: "t2".into(), title: "Two".into(), duration_ms: 180_000, ..Default::default() },
+            Track { id: "t3".into(), title: "Three".into(), duration_ms: 180_000, ..Default::default() },
+            Track { id: "t4".into(), title: "Four".into(), duration_ms: 180_000, ..Default::default() },
+        ];
+        app.play_tracks(tracks, Start::Track(0));
+        let seq_t1 = app.play_seq;
+
+        // Press Next three times rapidly -> lands cleanly on t4.
+        app.next();
+        app.next();
+        app.next();
+        let seq_t4 = app.play_seq;
+        assert_eq!(app.now.as_ref().unwrap().id, "t4");
+        assert!(seq_t4 > seq_t1);
+
+        // Stale finish_play from t1 must be ignored.
+        assert!(!app.finish_play(seq_t1, 0, Ok(StreamQuality { codec: "musickit".into(), ..Default::default() })));
+        assert_eq!(app.now.as_ref().unwrap().id, "t4");
+
+        // Pause, then verify a failed resume rolls back optimistically to Paused.
+        app.pause_playback();
+        assert_eq!(app.status.state, PlayerState::Paused);
+        let tr_before = app.transport_seq;
+        app.transport_seq += 1;
+        let tr_resume = app.transport_seq;
+        app.set_transport_running(true);
+        assert_eq!(app.status.state, PlayerState::Playing);
+        // Superseded older transport response must be ignored.
+        assert!(!app.finish_transport_cmd(seq_t4, tr_before, false, Err(lyra_core::Error::Other("stale".into()))));
+        assert_eq!(app.status.state, PlayerState::Playing);
+        // Active failed resume rolls back to Paused and raises a toast.
+        assert!(app.finish_transport_cmd(seq_t4, tr_resume, true, Err(lyra_core::Error::Other("boom".into()))));
+        assert_eq!(app.status.state, PlayerState::Paused);
+        assert!(app.toast.is_some());
+
+        // Seeking while paused keeps state Paused, pins seek, and ignores stale poll.
+        app.seek_ms(60_000.0);
+        assert_eq!(app.status.state, PlayerState::Paused);
+        assert!((app.progress.position_ms(app.clock) - 60_000.0).abs() < 1.0);
+        let stale = PlayerStatus {
+            state: PlayerState::Paused,
+            position: Duration::from_millis(5_000),
+            duration: Duration::from_millis(180_000),
+            track_id: Some("t4".into()),
+            ..Default::default()
+        };
+        assert!(!app.on_status(seq_t4, Ok(stale)));
+        assert!((app.progress.position_ms(app.clock) - 60_000.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn transitional_paused_status_during_loading_does_not_pause_playback() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+        struct PauseSpy(Arc<AtomicUsize>);
+        impl lyra_core::Playback for PauseSpy {
+            fn play(&self, _: &Track, _: lyra_core::PlaybackPref, _: u64) -> lyra_core::Result<StreamQuality> {
+                Ok(StreamQuality { codec: "musickit".into(), ..Default::default() })
+            }
+            fn pause(&self) -> lyra_core::Result<()> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn resume(&self) -> lyra_core::Result<()> { Ok(()) }
+            fn stop(&self) -> lyra_core::Result<()> { Ok(()) }
+            fn seek(&self, _: u64) -> lyra_core::Result<()> { Ok(()) }
+            fn set_volume(&self, _: u8) -> lyra_core::Result<()> { Ok(()) }
+            fn status(&self) -> lyra_core::Result<PlayerStatus> { Ok(PlayerStatus::default()) }
+            fn prefetch(&self, _: &[Track], _: lyra_core::PlaybackPref) -> lyra_core::Result<()> { Ok(()) }
+            fn lossless_status(&self) -> lyra_core::Result<lyra_core::LosslessStatus> { Ok(Default::default()) }
+            fn drm_sign_in(&self, _: &str, _: &str) -> lyra_core::Result<lyra_core::DrmAuthStep> {
+                Err(lyra_core::Error::Other("unused".into()))
+            }
+            fn drm_submit_code(&self, _: &str) -> lyra_core::Result<lyra_core::DrmAuthStep> {
+                Err(lyra_core::Error::Other("unused".into()))
+            }
+            fn drm_sign_out(&self) -> lyra_core::Result<()> { Ok(()) }
+            fn drm_account(&self) -> lyra_core::Result<lyra_core::DrmAccount> {
+                Err(lyra_core::Error::Other("unused".into()))
+            }
+            fn set_credentials(&self, _: &lyra_core::Credentials) -> lyra_core::Result<()> { Ok(()) }
+        }
+
+        let pauses = Arc::new(AtomicUsize::new(0));
+        let mut app = Lyra::new(Backend::with_playback(Arc::new(PauseSpy(pauses.clone()))), Saved::default());
+        app.sync = true;
+        app.defer_spawns = true;
+        app.play_tracks(
+            vec![Track {
+                id: "itunes:song:157427932".into(),
+                title: "Take Five".into(),
+                duration_ms: 324_160,
+                ..Default::default()
+            }],
+            Start::Track(0),
+        );
+        let seq = app.play_seq;
+        assert_eq!(app.status.state, PlayerState::Loading);
+
+        // MusicKit reports `.paused` during `prepareToPlay()` / right after `play()` returns.
+        assert!(!app.on_status(
+            seq,
+            Ok(PlayerStatus {
+                state: PlayerState::Paused,
+                position: Duration::ZERO,
+                duration: Duration::from_millis(324_160),
+                track_id: Some("itunes:song:157427932".into()),
+                ..Default::default()
+            }),
+        ));
+        assert_eq!(app.status.state, PlayerState::Loading);
+
+        // Now play() finishes: MUST stay Playing and MUST NOT send a spurious pause().
+        assert!(app.finish_play(
+            seq,
+            0,
+            Ok(StreamQuality { codec: "musickit".into(), ..Default::default() }),
+        ));
+        assert_eq!(app.status.state, PlayerState::Playing);
+        assert_eq!(pauses.load(Ordering::SeqCst), 0);
+
+        // Verify an EXPLICIT user pause while Loading IS still honored.
+        app.open_current_at(0);
+        let seq2 = app.play_seq;
+        app.pause_playback();
+        assert_eq!(app.status.state, PlayerState::Paused);
+        app.deferred_spawns.clear();
+        pauses.store(0, Ordering::SeqCst);
+        assert!(app.finish_play(
+            seq2,
+            0,
+            Ok(StreamQuality { codec: "musickit".into(), ..Default::default() }),
+        ));
+        assert_eq!(app.status.state, PlayerState::Paused);
+        for job in std::mem::take(&mut app.deferred_spawns) {
+            job(&mut app);
+        }
+        assert_eq!(pauses.load(Ordering::SeqCst), 1);
     }
 }

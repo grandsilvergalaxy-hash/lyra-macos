@@ -1490,6 +1490,10 @@ impl MockPlayback {
 }
 
 impl Playback for MockPlayback {
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities::full()
+    }
+
     fn play(&self, track: &Track, pref: PlaybackPref, start_ms: u64) -> Result<StreamQuality> {
         let mut t = lock(&self.t);
         let start_ms = if track.duration_ms > 0 {

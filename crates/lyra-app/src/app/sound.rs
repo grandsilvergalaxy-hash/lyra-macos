@@ -279,7 +279,9 @@ impl Lyra {
     }
 
     pub fn toggle_quality_popover(&mut self) {
-        if self.quality.is_none() {
+        let can_show = self.quality.is_some()
+            || (self.be.capabilities().audio_variant_metadata && self.now.is_some());
+        if !can_show {
             self.quality_popover_open = false;
             return;
         }
@@ -422,6 +424,226 @@ impl Lyra {
                     log::warn!("equalizer update failed: {e}");
                 }
                 false
+            },
+        );
+    }
+
+    // ── External Music.app native equalizer (never issues playback commands) ──
+
+    /// Refreshes the external player's native EQ state (non-blocking, no polling).
+    pub fn refresh_external_eq(&mut self) {
+        if !self.be.capabilities().external_eq {
+            self.external_eq = Load::Idle;
+            self.external_eq_error = None;
+            self.external_eq_menu_open = false;
+            return;
+        }
+        if matches!(self.external_eq, Load::Loading) {
+            return;
+        }
+        if self.external_eq.is_idle() {
+            self.external_eq = Load::Loading;
+        }
+        self.external_eq_error = None;
+        self.spawn(
+            "external eq state",
+            |be| be.playback.external_eq_state(),
+            |s, res| {
+                if !s.be.capabilities().external_eq {
+                    s.external_eq = Load::Idle;
+                    s.external_eq_error = None;
+                    s.external_eq_menu_open = false;
+                    return true;
+                }
+                match res {
+                    Ok(state) => {
+                        s.external_eq = Load::Ready(state);
+                        s.external_eq_error = None;
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        s.external_eq = Load::Failed(msg.clone());
+                        s.external_eq_error = Some(msg);
+                    }
+                }
+                true
+            },
+        );
+    }
+
+    pub fn set_external_eq_enabled(&mut self, enabled: bool) {
+        if !self.be.capabilities().external_eq {
+            return;
+        }
+        if let Load::Ready(st) = &mut self.external_eq {
+            st.enabled = enabled;
+        }
+        self.external_eq_error = None;
+        self.spawn(
+            "set external eq enabled",
+            move |be| {
+                let res = be.playback.set_external_eq_enabled(enabled);
+                let state = be.playback.external_eq_state();
+                (res, state)
+            },
+            |s, (res, state)| {
+                if !s.be.capabilities().external_eq {
+                    return false;
+                }
+                match (res, state) {
+                    (Ok(()), Ok(st)) => {
+                        s.external_eq = Load::Ready(st);
+                        s.external_eq_error = None;
+                    }
+                    (Err(e), Ok(st)) => {
+                        s.external_eq = Load::Ready(st);
+                        s.external_eq_error = Some(e.to_string());
+                    }
+                    (Err(e), Err(_)) | (Ok(()), Err(e)) => {
+                        let msg = e.to_string();
+                        s.external_eq = Load::Failed(msg.clone());
+                        s.external_eq_error = Some(msg);
+                    }
+                }
+                true
+            },
+        );
+    }
+
+    pub fn select_external_eq_preset(&mut self, name: String) {
+        self.external_eq_menu_open = false;
+        if !self.be.capabilities().external_eq {
+            return;
+        }
+        self.external_eq_error = None;
+        self.spawn(
+            "set external eq preset",
+            move |be| {
+                let res = be.playback.set_external_eq_preset(&name);
+                let state = be.playback.external_eq_state();
+                (res, state)
+            },
+            |s, (res, state)| {
+                if !s.be.capabilities().external_eq {
+                    return false;
+                }
+                match (res, state) {
+                    (Ok(()), Ok(st)) => {
+                        s.external_eq = Load::Ready(st);
+                        s.external_eq_error = None;
+                    }
+                    (Err(e), Ok(st)) => {
+                        s.external_eq = Load::Ready(st);
+                        s.external_eq_error = Some(e.to_string());
+                    }
+                    (Err(e), Err(_)) | (Ok(()), Err(e)) => {
+                        let msg = e.to_string();
+                        s.external_eq = Load::Failed(msg.clone());
+                        s.external_eq_error = Some(msg);
+                    }
+                }
+                true
+            },
+        );
+    }
+
+    pub fn set_external_eq_preamp_preview(&mut self, db: f32) {
+        if let Load::Ready(st) = &mut self.external_eq
+            && st.editable_bands
+        {
+            st.preamp = (db.clamp(-12.0, 12.0) * 2.0).round() / 2.0;
+        }
+    }
+
+    pub fn commit_external_eq_preamp(&mut self, db: f32) {
+        if !self.be.capabilities().external_eq {
+            return;
+        }
+        let clamped = (db.clamp(-12.0, 12.0) * 2.0).round() / 2.0;
+        if let Load::Ready(st) = &mut self.external_eq {
+            if !st.editable_bands {
+                return;
+            }
+            st.preamp = clamped;
+        }
+        self.external_eq_error = None;
+        self.spawn(
+            "set external eq preamp",
+            move |be| {
+                let res = be.playback.set_external_eq_preamp(clamped);
+                let state = be.playback.external_eq_state();
+                (res, state)
+            },
+            |s, (res, state)| {
+                if !s.be.capabilities().external_eq {
+                    return false;
+                }
+                match (res, state) {
+                    (Ok(()), Ok(st)) => {
+                        s.external_eq = Load::Ready(st);
+                        s.external_eq_error = None;
+                    }
+                    (Err(e), Ok(st)) => {
+                        s.external_eq = Load::Ready(st);
+                        s.external_eq_error = Some(e.to_string());
+                    }
+                    (Err(e), Err(_)) | (Ok(()), Err(e)) => {
+                        s.external_eq_error = Some(e.to_string());
+                    }
+                }
+                true
+            },
+        );
+    }
+
+    pub fn set_external_eq_band_preview(&mut self, band: usize, db: f32) {
+        if let Load::Ready(st) = &mut self.external_eq
+            && st.editable_bands
+            && let Some(slot) = st.bands.get_mut(band)
+        {
+            *slot = (db.clamp(-12.0, 12.0) * 2.0).round() / 2.0;
+        }
+    }
+
+    pub fn commit_external_eq_band(&mut self, band: usize, db: f32) {
+        if !self.be.capabilities().external_eq {
+            return;
+        }
+        let clamped = (db.clamp(-12.0, 12.0) * 2.0).round() / 2.0;
+        if let Load::Ready(st) = &mut self.external_eq {
+            if !st.editable_bands {
+                return;
+            }
+            if let Some(slot) = st.bands.get_mut(band) {
+                *slot = clamped;
+            }
+        }
+        self.external_eq_error = None;
+        self.spawn(
+            "set external eq band",
+            move |be| {
+                let res = be.playback.set_external_eq_band(band, clamped);
+                let state = be.playback.external_eq_state();
+                (res, state)
+            },
+            |s, (res, state)| {
+                if !s.be.capabilities().external_eq {
+                    return false;
+                }
+                match (res, state) {
+                    (Ok(()), Ok(st)) => {
+                        s.external_eq = Load::Ready(st);
+                        s.external_eq_error = None;
+                    }
+                    (Err(e), Ok(st)) => {
+                        s.external_eq = Load::Ready(st);
+                        s.external_eq_error = Some(e.to_string());
+                    }
+                    (Err(e), Err(_)) | (Ok(()), Err(e)) => {
+                        s.external_eq_error = Some(e.to_string());
+                    }
+                }
+                true
             },
         );
     }

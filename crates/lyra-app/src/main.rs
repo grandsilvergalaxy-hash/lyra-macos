@@ -114,14 +114,16 @@ fn main() {
         .on_placement(on_placement)
         .on_focus(on_focus)
         // Covers handle.quit(), tx.quit() and the last window closing before _exit.
-        .on_quit(|s, _| s.close_history())
-        .menu_item(
+        .on_quit(|s, _| s.close_history());
+    if !cfg!(target_os = "macos") || mock {
+        app = app.menu_item(
             rune::MenuItem::new("New Playlist…", new_playlist_action)
                 .menu("File")
                 .id("new-playlist")
                 .key_equivalent("mod+n".parse().expect("mod+n"))
                 .keys_first(),
         );
+    }
     if let Some(p) = placement {
         app = app.window_placement(p);
     }
@@ -140,7 +142,12 @@ fn main() {
         app.init(move || {
             let offline = saved.offline_mode;
             #[cfg(target_os = "macos")]
-            let be = Backend::for_launch(mock, offline, saved.musicapp_catalog);
+            let be = Backend::for_launch(
+                mock,
+                offline,
+                saved.musicapp_catalog,
+                saved.musicapp_playback_fallback,
+            );
             #[cfg(not(target_os = "macos"))]
             let be = Backend::for_launch(mock, offline);
             let mut s = Lyra::new(be, saved);
@@ -154,7 +161,12 @@ fn main() {
             .init(move || {
                 let offline = saved.offline_mode;
                 #[cfg(target_os = "macos")]
-                let be = Backend::for_launch(mock, offline, saved.musicapp_catalog);
+                let be = Backend::for_launch(
+                    mock,
+                    offline,
+                    saved.musicapp_catalog,
+                    saved.musicapp_playback_fallback,
+                );
                 #[cfg(not(target_os = "macos"))]
                 let be = Backend::for_launch(mock, offline);
                 let mut s = Lyra::new(be, saved);

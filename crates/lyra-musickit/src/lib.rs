@@ -16,10 +16,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use lyra_core::{
-    Album, Artist, Artwork, AudioOutputDevice, AudioTraits, BrowseHome, Catalog, Credentials,
-    DrmAccount, DrmAuthStep, EqualizerSettings, Error, Item, LibraryAdd, LosslessStatus,
-    LoudnessSettings, Lyrics, Playback, PlaybackPref, PlayerState, PlayerStatus, Playlist,
-    RadioHome, Result, SearchResults, Shelf, SingAlongSettings, Station, StationTracks,
+    Album, Artist, Artwork, AudioOutputDevice, AudioTraits, AudioVariant, BackendCapabilities, BrowseHome,
+    Catalog, Credentials, DrmAccount, DrmAuthStep, EqualizerSettings, Error, Item, LibraryAdd,
+    LosslessStatus, LoudnessSettings, Lyrics, Playback, PlaybackPref, PlayerState, PlayerStatus,
+    Playlist, RadioHome, Result, SearchResults, Shelf, SingAlongSettings, Station, StationTracks,
     StreamQuality, Track, TransitionMode,
 };
 use serde::Deserialize;
@@ -29,6 +29,25 @@ pub fn is_musickit_artwork_url(url: &str) -> bool {
     let lower = url.trim().to_ascii_lowercase();
     lower.starts_with("musickit://artwork/")
 }
+
+/// Extracts the numeric Apple Music catalog ID from an `"itunes:song:<id>"` track identifier.
+pub fn parse_itunes_song_id(id: &str) -> Option<&str> {
+    let rest = id.strip_prefix("itunes:song:")?;
+    (!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())).then_some(rest)
+}
+
+fn normalize_status_track_id(last_track_id: Option<&str>, raw_track_id: Option<String>) -> Option<String> {
+    if let (Some(last), Some(raw)) = (last_track_id, raw_track_id.as_deref())
+        && parse_itunes_song_id(last) == Some(raw)
+    {
+        return Some(last.to_string());
+    }
+    raw_track_id
+}
+
+/// Message returned when a playlist write is attempted on native macOS `MusicKit`
+/// (Apple marks `MusicLibrary` write APIs `@available(macOS, unavailable)`).
+pub const PLAYLIST_EDIT_UNAVAILABLE_MSG: &str = "Playlist editing is unavailable via native macOS MusicKit (Apple marks MusicLibrary write APIs unavailable on macOS, and Apple Music API playlist writes require a paid developer token). Edit playlists directly in Music.app.";
 
 /// Message returned for features that require a MusicKit developer token
 /// (paid Apple Developer Program membership + MusicKit App Service).
@@ -91,6 +110,14 @@ mod imp {
         fn lyra_mk_library_playlists_json(limit: i32, offset: i32) -> *mut c_char;
         fn lyra_mk_library_playlist_json(id: *const c_char) -> *mut c_char;
         fn lyra_mk_play_song(id: *const c_char, start_ms: u64) -> *mut c_char;
+        fn lyra_mk_play_catalog_song(
+            catalog_id: *const c_char,
+            title: *const c_char,
+            artist: *const c_char,
+            album: *const c_char,
+            duration_ms: u64,
+            start_ms: u64,
+        ) -> *mut c_char;
         fn lyra_mk_pause();
         fn lyra_mk_resume() -> *mut c_char;
         fn lyra_mk_stop();
@@ -206,6 +233,34 @@ mod imp {
         }
     }
 
+    pub fn play_catalog_song(
+        catalog_id: &str,
+        title: &str,
+        artist: &str,
+        album: &str,
+        duration_ms: u64,
+        start_ms: u64,
+    ) -> Result<()> {
+        let c_id = CString::new(catalog_id).map_err(|_| Error::Other("invalid catalog song id".into()))?;
+        let c_title = CString::new(title.replace('\0', "")).unwrap_or_default();
+        let c_artist = CString::new(artist.replace('\0', "")).unwrap_or_default();
+        let c_album = CString::new(album.replace('\0', "")).unwrap_or_default();
+        // SAFETY: valid CString pointers for duration of call; NULL return means success.
+        match take_string(unsafe {
+            lyra_mk_play_catalog_song(
+                c_id.as_ptr(),
+                c_title.as_ptr(),
+                c_artist.as_ptr(),
+                c_album.as_ptr(),
+                duration_ms,
+                start_ms,
+            )
+        }) {
+            None => Ok(()),
+            Some(err) => Err(Error::Other(err)),
+        }
+    }
+
     pub fn pause() {
         // SAFETY: delegates to ApplicationMusicPlayer.shared.pause().
         unsafe { lyra_mk_pause() };
@@ -275,6 +330,16 @@ mod imp {
     pub fn play_song(_id: &str, _start_ms: u64) -> Result<()> {
         Err(Error::Other("MusicKit is only available on macOS".into()))
     }
+    pub fn play_catalog_song(
+        _catalog_id: &str,
+        _title: &str,
+        _artist: &str,
+        _album: &str,
+        _duration_ms: u64,
+        _start_ms: u64,
+    ) -> Result<()> {
+        Err(Error::Other("MusicKit is only available on macOS".into()))
+    }
     pub fn pause() {}
     pub fn resume() -> Result<()> {
         Err(Error::Other("MusicKit is only available on macOS".into()))
@@ -317,6 +382,8 @@ struct RawSong {
     artwork_url: Option<String>,
     #[serde(default)]
     date_added: Option<String>,
+    #[serde(default)]
+    audio_variants: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -337,6 +404,8 @@ struct RawAlbum {
     editorial_notes: Option<String>,
     #[serde(default)]
     tracks: Option<Vec<RawSong>>,
+    #[serde(default)]
+    audio_variants: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -385,7 +454,48 @@ fn artwork_from_url(url: Option<String>) -> Option<Artwork> {
     })
 }
 
+/// Maps verified MusicKit `Song.audioVariants` tokens into Lyra's `AudioTraits` and
+/// ordered `AudioVariant` list without inferring active stream quality, bit depth, or sample rate.
+pub fn map_audio_variants(raw: &[String]) -> (AudioTraits, Vec<AudioVariant>) {
+    let mut traits = AudioTraits::default();
+    let mut variants = Vec::new();
+    let mut push_unique = |v: AudioVariant| {
+        if !variants.contains(&v) {
+            variants.push(v);
+        }
+    };
+    for token in raw {
+        match token.as_str() {
+            "lossless" => {
+                traits.lossless = true;
+                push_unique(AudioVariant::Lossless);
+            }
+            "hi-res-lossless" => {
+                traits.hi_res_lossless = true;
+                traits.lossless = true;
+                push_unique(AudioVariant::HiResLossless);
+            }
+            "dolby-atmos" => {
+                traits.atmos = true;
+                push_unique(AudioVariant::DolbyAtmos);
+            }
+            "dolby-audio" => {
+                push_unique(AudioVariant::DolbyAudio);
+            }
+            "spatial-audio" => {
+                push_unique(AudioVariant::SpatialAudio);
+            }
+            "lossy-stereo" => {
+                push_unique(AudioVariant::LossyStereo);
+            }
+            _ => {}
+        }
+    }
+    (traits, variants)
+}
+
 fn map_song(r: RawSong) -> Track {
+    let (traits, audio_variants) = map_audio_variants(&r.audio_variants);
     Track {
         id: r.id,
         title: r.title,
@@ -398,7 +508,8 @@ fn map_song(r: RawSong) -> Track {
         disc_number: r.disc_number,
         explicit: r.explicit,
         artwork: artwork_from_url(r.artwork_url),
-        traits: AudioTraits::default(),
+        traits,
+        audio_variants,
         is_music_video: false,
         in_library: true,
         date_added: r.date_added,
@@ -407,6 +518,7 @@ fn map_song(r: RawSong) -> Track {
 }
 
 fn map_album(r: RawAlbum) -> Album {
+    let (traits, _) = map_audio_variants(&r.audio_variants);
     let tracks = r
         .tracks
         .unwrap_or_default()
@@ -425,7 +537,7 @@ fn map_album(r: RawAlbum) -> Album {
         artwork: artwork_from_url(r.artwork_url),
         editorial_notes: r.editorial_notes,
         tracks,
-        traits: AudioTraits::default(),
+        traits,
         in_library: true,
         ..Album::default()
     }
@@ -677,6 +789,23 @@ impl Catalog for MusicKitCatalog {
     fn station_tracks(&self, _id: &str, _offset: usize) -> Result<StationTracks> {
         Err(Error::Other(DEV_TOKEN_REQUIRED_MSG.into()))
     }
+
+    fn can_edit_playlists(&self) -> bool {
+        false
+    }
+
+    fn create_library_playlist(
+        &self,
+        _name: &str,
+        _description: Option<&str>,
+        _tracks: &[Track],
+    ) -> Result<Playlist> {
+        Err(Error::Other(PLAYLIST_EDIT_UNAVAILABLE_MSG.into()))
+    }
+
+    fn add_playlist_tracks(&self, _id: &str, _tracks: &[Track]) -> Result<()> {
+        Err(Error::Other(PLAYLIST_EDIT_UNAVAILABLE_MSG.into()))
+    }
 }
 
 /// Native macOS MusicKit playback backend powered by `ApplicationMusicPlayer.shared`.
@@ -692,10 +821,43 @@ impl MusicKitPlayback {
 }
 
 impl Playback for MusicKitPlayback {
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities {
+            // ApplicationMusicPlayer exposes no per-player volume API on macOS.
+            per_app_volume: false,
+            output_device_selection: false,
+            equalizer: false,
+            external_eq: false,
+            audio_variant_metadata: true,
+            loudness_norm: false,
+            sing_along: false,
+            crossfade_automix: false,
+            custom_queue: true,
+            seeking: true,
+        }
+    }
+
     fn play(&self, track: &Track, _pref: PlaybackPref, start_ms: u64) -> Result<StreamQuality> {
         ensure_authorized()?;
-        imp::play_song(&track.id, start_ms)?;
+        // Set last_track_id before invoking Swift so any concurrent status check knows
+        // which track was requested; clear on error.
         *self.last_track_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(track.id.clone());
+        let res = if let Some(catalog_id) = parse_itunes_song_id(&track.id) {
+            imp::play_catalog_song(
+                catalog_id,
+                &track.title,
+                &track.artist,
+                &track.album,
+                track.duration_ms,
+                start_ms,
+            )
+        } else {
+            imp::play_song(&track.id, start_ms)
+        };
+        if let Err(err) = res {
+            log::warn!("MusicKit play failed (track_id={}): {err}", track.id);
+            return Err(err);
+        }
         // ApplicationMusicPlayer manages format/bitrate negotiation internally and does not
         // expose the active PCM stream parameters.
         Ok(StreamQuality {
@@ -710,7 +872,11 @@ impl Playback for MusicKitPlayback {
     }
 
     fn resume(&self) -> Result<()> {
-        imp::resume()
+        let res = imp::resume();
+        if let Err(ref err) = res {
+            log::warn!("MusicKit resume failed: {err}");
+        }
+        res
     }
 
     fn stop(&self) -> Result<()> {
@@ -741,17 +907,27 @@ impl Playback for MusicKitPlayback {
             "stopped" => PlayerState::Ended,
             "error" => {
                 if let Some(err) = raw.error {
-                    log::warn!("MusicKit playback error: {err}");
+                    log::warn!("MusicKit playback status error: {err}");
                 }
                 PlayerState::Error
             }
             _ => PlayerState::Idle,
         };
+        // Do NOT synthesize `transition_seq` from polled `queue.currentEntry`: during
+        // async `play_song()` swaps, `currentEntry` momentarily lags on the previous song,
+        // which caused `maybe_accept_seamless_transition` to cascade-skip the queue.
+        let last_id = self
+            .last_track_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let track_id = normalize_status_track_id(last_id.as_deref(), raw.track_id);
         Ok(PlayerStatus {
             state,
             position: Duration::from_millis(raw.position_ms),
             duration: Duration::from_millis(raw.duration_ms),
-            track_id: raw.track_id,
+            track_id,
+            transition_seq: 0,
             quality: Some(StreamQuality {
                 codec: "musickit".into(),
                 ..Default::default()
@@ -926,6 +1102,105 @@ mod tests {
         assert_eq!(mapped_pl.title, "My Playlist");
         assert!(mapped_pl.is_library);
         assert!(mapped_pl.in_library);
+        assert!(!mapped_pl.can_edit);
+
+        let catalog = MusicKitCatalog::new();
+        assert!(!catalog.can_edit_playlists());
+        let create_err = catalog
+            .create_library_playlist("Test", None, &[])
+            .unwrap_err()
+            .to_string();
+        assert!(create_err.contains("MusicLibrary"));
+        let add_err = catalog
+            .add_playlist_tracks("p.123", &[])
+            .unwrap_err()
+            .to_string();
+        assert!(add_err.contains("MusicLibrary"));
+    }
+
+    #[test]
+    fn map_audio_variants_never_infers_hi_res_or_atmos() {
+        // Empty / unknown variants stay completely empty.
+        let (t, v) = map_audio_variants(&["future-unknown".into()]);
+        assert_eq!(t, AudioTraits::default());
+        assert!(v.is_empty());
+
+        // Lossy stereo only -> no lossless / hi-res / atmos flags.
+        let (t, v) = map_audio_variants(&["lossy-stereo".into()]);
+        assert!(!t.lossless && !t.hi_res_lossless && !t.atmos);
+        assert_eq!(v, vec![AudioVariant::LossyStereo]);
+
+        // Standard Lossless MUST NOT set hi_res_lossless.
+        let (t, v) = map_audio_variants(&["lossless".into(), "lossless".into()]);
+        assert!(t.lossless);
+        assert!(!t.hi_res_lossless);
+        assert!(!t.atmos);
+        assert_eq!(v, vec![AudioVariant::Lossless]);
+
+        // Hi-Res Lossless sets both hi_res_lossless and lossless.
+        let (t, v) = map_audio_variants(&["hi-res-lossless".into()]);
+        assert!(t.lossless && t.hi_res_lossless);
+        assert!(!t.atmos);
+        assert_eq!(v, vec![AudioVariant::HiResLossless]);
+
+        // Dolby Audio MUST NOT be mislabeled as Dolby Atmos.
+        let (t, v) = map_audio_variants(&["dolby-audio".into(), "spatial-audio".into()]);
+        assert!(!t.atmos && !t.lossless && !t.hi_res_lossless);
+        assert_eq!(v, vec![AudioVariant::DolbyAudio, AudioVariant::SpatialAudio]);
+
+        // Combined Lossless + Dolby Atmos (exact live probe case).
+        let (t, v) = map_audio_variants(&["lossless".into(), "dolby-atmos".into()]);
+        assert!(t.lossless && !t.hi_res_lossless && t.atmos);
+        assert_eq!(v, vec![AudioVariant::Lossless, AudioVariant::DolbyAtmos]);
+
+        // RawSong JSON decoding round-trips audio_variants cleanly.
+        let song: RawSong = serde_json::from_str(
+            r#"{"id":"i.1","title":"Song","audio_variants":["lossless","dolby-atmos"]}"#,
+        )
+        .unwrap();
+        let mapped = map_song(song);
+        assert!(mapped.traits.lossless && !mapped.traits.hi_res_lossless && mapped.traits.atmos);
+        assert_eq!(
+            mapped.audio_variants,
+            vec![AudioVariant::Lossless, AudioVariant::DolbyAtmos]
+        );
+    }
+
+    #[test]
+    fn musickit_capabilities_match_supported_apis() {
+        let caps = MusicKitPlayback::new().capabilities();
+        assert!(!caps.per_app_volume);
+        assert!(!caps.output_device_selection);
+        assert!(!caps.equalizer);
+        assert!(!caps.external_eq);
+        assert!(caps.audio_variant_metadata);
+        assert!(!caps.loudness_norm);
+        assert!(!caps.sing_along);
+        assert!(!caps.crossfade_automix);
+        assert!(caps.custom_queue);
+        assert!(caps.seeking);
+    }
+
+    #[test]
+    fn parse_itunes_song_id_and_status_normalization() {
+        assert_eq!(parse_itunes_song_id("itunes:song:157427932"), Some("157427932"));
+        assert_eq!(parse_itunes_song_id("itunes:song:"), None);
+        assert_eq!(parse_itunes_song_id("itunes:song:abc"), None);
+        assert_eq!(parse_itunes_song_id("itunes:album:123"), None);
+        assert_eq!(parse_itunes_song_id("i.rXzZrRdHMWeOqxd"), None);
+
+        assert_eq!(
+            normalize_status_track_id(Some("itunes:song:157427932"), Some("157427932".into())),
+            Some("itunes:song:157427932".into())
+        );
+        assert_eq!(
+            normalize_status_track_id(Some("itunes:song:157427932"), Some("999".into())),
+            Some("999".into())
+        );
+        assert_eq!(
+            normalize_status_track_id(Some("i.abc"), Some("i.abc".into())),
+            Some("i.abc".into())
+        );
     }
 
     #[test]

@@ -532,6 +532,7 @@ fn into_track_in(res: RawResource, inherited: Inherited<'_>) -> Option<Track> {
         explicit,
         artwork: artwork_from_attrs(&mut attrs),
         traits,
+        audio_variants: Vec::new(),
         is_music_video,
         composer,
         genre,

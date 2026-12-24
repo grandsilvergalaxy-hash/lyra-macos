@@ -434,6 +434,10 @@ impl PlatformMpris {
         state.apply_control(shuffle, repeat, current, upcoming);
     }
 
+    pub(crate) fn set_artwork_bytes(&self, _expected_track_id: Option<&str>, _bytes: Option<&[u8]>) {}
+
+    pub(crate) fn clear(&self) {}
+
     fn emit_diff(&self, diff: &UpdateDiff) {
         if diff.has_property_changes() {
             let mut changed: HashMap<&'static str, OwnedValue> = HashMap::with_capacity(8);

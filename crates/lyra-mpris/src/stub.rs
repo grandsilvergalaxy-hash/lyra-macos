@@ -32,4 +32,8 @@ impl PlatformMpris {
         _upcoming: &[&Track],
     ) {
     }
+
+    pub(crate) fn set_artwork_bytes(&self, _expected_track_id: Option<&str>, _bytes: Option<&[u8]>) {}
+
+    pub(crate) fn clear(&self) {}
 }

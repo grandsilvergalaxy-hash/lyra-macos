@@ -26,6 +26,15 @@ impl Lyra {
     /// Opens the new-playlist sheet. `tracks` are attached on Create
     /// (one song, or every song of an album).
     pub fn open_new_playlist(&mut self, tracks: Vec<Track>) {
+        if !self.be.catalog.can_edit_playlists() {
+            self.add_playlist = None;
+            self.menu = None;
+            self.playlist_menu = None;
+            self.show_error_toast(
+                "Creating playlists is unavailable via native macOS MusicKit without a paid developer token. Create playlists directly in Music.app.",
+            );
+            return;
+        }
         self.menu = None;
         self.add_playlist = None;
         self.playlist_menu = None;
@@ -102,6 +111,10 @@ impl Lyra {
     }
 
     pub fn open_add_playlist(&mut self, anchor: String, tracks: Vec<Track>) {
+        if !self.be.catalog.can_edit_playlists() {
+            self.add_playlist = None;
+            return;
+        }
         self.menu = None;
         self.playlist_menu = None;
         self.new_playlist = None;
@@ -156,6 +169,7 @@ impl Lyra {
                 if let Err(err) = result {
                     log::warn!("could not add to playlist: {err}");
                     s.revert_added(&id, &added, before);
+                    s.show_error_toast(err);
                 }
                 true
             },
@@ -227,6 +241,7 @@ impl Lyra {
 
     fn revert_created(&mut self, pending: &str, err: &str) {
         log::warn!("could not create playlist: {err}");
+        self.show_error_toast(err);
         let saved = self.playlists.get(pending).and_then(Load::ready).cloned();
         self.forget_playlist(pending);
         if let Some(playlist) = saved {

@@ -85,6 +85,7 @@ pub fn rows(s: &Lyra) -> Vec<AddRow> {
 pub fn menu(s: &Lyra, open: &AddPlaylistMenu, t: Theme) -> rune::El {
     let tracks = Rc::new(open.tracks.clone());
     let new_tracks = Rc::clone(&tracks);
+    let can_edit_any = s.be.catalog.can_edit_playlists();
     let mut list = col()
         .key("add-pl-items")
         .w(260.0)
@@ -101,17 +102,28 @@ pub fn menu(s: &Lyra, open: &AddPlaylistMenu, t: Theme) -> rune::El {
                 .color(t.text3)
                 .px(10.0)
                 .pt(4.0)
+                .pb(if can_edit_any { 6.0 } else { 2.0 }),
+        );
+    if !can_edit_any {
+        list = list.child(
+            text("Unavailable via native macOS MusicKit without a paid developer token. Edit playlists in Music.app.")
+                .key("add-pl-unavailable-note")
+                .font(theme::TINY)
+                .color(t.text3)
+                .wrap()
+                .px(10.0)
                 .pb(6.0),
-        )
-        .child(kit::menu_row(
-            "add-pl-new",
-            new_playlist_label(open.tracks.len()),
-            true,
-            28.0,
-            None,
-            t,
-            move |s: &mut Lyra, _| s.open_new_playlist((*new_tracks).clone()),
-        ));
+        );
+    }
+    list = list.child(kit::menu_row(
+        "add-pl-new",
+        new_playlist_label(open.tracks.len()),
+        can_edit_any,
+        28.0,
+        None,
+        t,
+        move |s: &mut Lyra, _| s.open_new_playlist((*new_tracks).clone()),
+    ));
     let playlist_rows = rows(s);
     if !playlist_rows.is_empty() {
         list = list.child(kit::padded_divider(8.0, 4.0, t.sep, t).key("add-pl-sep"));
@@ -198,5 +210,67 @@ mod tests {
         assert_eq!(new_playlist_label(1), "New Playlist…");
         assert_eq!(new_playlist_label(2), "Add to New Playlist…");
         assert_eq!(new_playlist_label(12), "Add to New Playlist…");
+    }
+
+    #[test]
+    fn read_only_catalog_disables_new_playlist_and_explains_why() {
+        use std::sync::Arc;
+        use lyra_core::{Catalog, Error, Result};
+
+        struct ReadOnlyCatalog;
+        impl Catalog for ReadOnlyCatalog {
+            fn home(&self) -> Result<Vec<lyra_core::Shelf>> { Ok(Vec::new()) }
+            fn search(&self, _: &str) -> Result<lyra_core::SearchResults> { Ok(Default::default()) }
+            fn suggestions(&self, _: &str) -> Result<Vec<String>> { Ok(Vec::new()) }
+            fn browse(&self) -> Result<lyra_core::BrowseHome> { Err(Error::NotFound) }
+            fn album(&self, _: &str) -> Result<lyra_core::Album> { Err(Error::NotFound) }
+            fn playlist(&self, _: &str) -> Result<Playlist> { Err(Error::NotFound) }
+            fn artist(&self, _: &str) -> Result<lyra_core::Artist> { Err(Error::NotFound) }
+            fn lyrics(&self, _: &str) -> Result<lyra_core::Lyrics> { Err(Error::NotFound) }
+            fn library_playlists(&self) -> Result<Vec<Playlist>> { Ok(Vec::new()) }
+            fn library_albums(&self) -> Result<Vec<lyra_core::Album>> { Ok(Vec::new()) }
+            fn library_songs(&self, _: usize) -> Result<Vec<Track>> { Ok(Vec::new()) }
+            fn recently_played(&self) -> Result<Vec<lyra_core::Item>> { Ok(Vec::new()) }
+            fn recently_added(&self) -> Result<Vec<lyra_core::Item>> { Ok(Vec::new()) }
+            fn add_to_library(&self, _: lyra_core::LibraryAdd, _: &str) -> Result<()> { Err(Error::Other("nope".into())) }
+            fn library_artists(&self) -> Result<Vec<lyra_core::Artist>> { Ok(Vec::new()) }
+            fn library_artist(&self, _: &str) -> Result<lyra_core::Artist> { Err(Error::NotFound) }
+            fn made_for_you(&self) -> Result<Vec<Playlist>> { Ok(Vec::new()) }
+            fn image(&self, _: &str) -> Result<Vec<u8>> { Err(Error::NotFound) }
+            fn radio(&self) -> Result<lyra_core::RadioHome> { Err(Error::NotFound) }
+            fn station(&self, _: &str) -> Result<lyra_core::Station> { Err(Error::NotFound) }
+            fn station_tracks(&self, _: &str, _: usize) -> Result<lyra_core::StationTracks> { Err(Error::NotFound) }
+            fn can_edit_playlists(&self) -> bool { false }
+        }
+
+        let mut be = Backend::mock();
+        be.catalog = Arc::new(ReadOnlyCatalog);
+        let mut lyra = Lyra::new(be, Saved::default());
+        lyra.lib_playlists = Load::Ready(vec![playlist("p.1", "Road Trip", false, None)]);
+        lyra.open_add_playlist("anchor".into(), vec![]);
+        // Read-only catalogs refuse to open the Add to Playlist popover altogether.
+        assert!(lyra.add_playlist.is_none());
+
+        // Even if forced open directly, New Playlist… and existing playlists stay disabled with an explanation.
+        lyra.add_playlist = Some(AddPlaylistMenu {
+            anchor: "anchor".into(),
+            tracks: vec![],
+        });
+
+        let mut rt = rune::Runtime::new(lyra, crate::ui::view, (1060.0, 900.0), rune::Env::default());
+        rt.frame(0.1);
+        assert!(rt.find("add-pl-unavailable-note").is_some());
+        let new_item = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("add-pl-new"))
+            .expect("add-pl-new");
+        assert!(new_item.disabled);
+        let p1 = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("add-pl-p.1"))
+            .expect("add-pl-p.1");
+        assert!(p1.disabled);
     }
 }

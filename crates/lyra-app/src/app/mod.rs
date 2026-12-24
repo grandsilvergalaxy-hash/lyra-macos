@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 use lyra_core::{
-    Album, Artist, AudioOutputDevice, BrowseHome, DEFAULT_CROSSFADE_SECS, EqualizerSettings, Genre,
+    Album, Artist, AudioOutputDevice, BrowseHome, DEFAULT_CROSSFADE_SECS, EqualizerSettings,
+    ExternalEqState, Genre,
     GenreDetail, Item, LoudnessSettings, Lyrics, PlaybackPref, PlayerStatus, Playlist, QualityPref,
     RadioHome, SearchResults, SearchSuggestions, Shelf, SingAlongSettings, SpatialMode,
     StreamQuality, Track, TransitionMode,
@@ -221,6 +222,10 @@ pub struct Lyra {
     pub be: Backend,
     pub handle: Option<AppHandle<Lyra>>,
     pub mpris: Option<lyra_mpris::Mpris>,
+    #[cfg(target_os = "macos")]
+    mpris_art_track: RefCell<Option<String>>,
+    #[cfg(target_os = "macos")]
+    mpris_art_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Keeps the computer from suspending on its own while a song plays.
     pub keep_awake: crate::keep_awake::KeepAwake,
     /// Headless renders run backend calls inline so snapshots are deterministic.
@@ -238,6 +243,7 @@ pub struct Lyra {
     pub media_cache_gib: u32,
     pub offline_mode: bool,
     pub musicapp_catalog: bool,
+    pub musicapp_playback_fallback: bool,
     pub clock: f64,
 
     pub page: Page,
@@ -391,6 +397,9 @@ pub struct Lyra {
     pub eq_open: bool,
     pub eq_preset_menu_open: bool,
     pub equalizer: EqualizerSettings,
+    pub external_eq: Load<ExternalEqState>,
+    pub external_eq_menu_open: bool,
+    pub external_eq_error: Option<String>,
     pub transition_mode: TransitionMode,
     pub loudness_norm: LoudnessSettings,
     pub sing_along: SingAlongSettings,
@@ -448,6 +457,8 @@ pub struct Lyra {
     ended_handled: bool,
     /// Bumped by every seek, so only the newest one reports a failure.
     seek_seq: u64,
+    /// Bumped by every pause/resume request, so stale async completions are ignored.
+    transport_seq: u64,
     /// Where the current song was last reopened after its stream died, in milliseconds.
     reopened_at: Option<f64>,
     play_seq: u64,
@@ -612,6 +623,10 @@ impl Lyra {
             be,
             handle: None,
             mpris: None,
+            #[cfg(target_os = "macos")]
+            mpris_art_track: RefCell::new(None),
+            #[cfg(target_os = "macos")]
+            mpris_art_seq: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             keep_awake: Default::default(),
             sync: false,
             #[cfg(test)]
@@ -623,6 +638,7 @@ impl Lyra {
             media_cache_gib: saved.media_cache_gib,
             offline_mode: saved.offline_mode,
             musicapp_catalog: saved.musicapp_catalog,
+            musicapp_playback_fallback: saved.musicapp_playback_fallback,
             clock: 0.0,
             page: saved.page.clone(),
             expanded_shelf: None,
@@ -719,6 +735,9 @@ impl Lyra {
             eq_open: false,
             eq_preset_menu_open: false,
             equalizer: saved.equalizer.clone(),
+            external_eq: Load::Idle,
+            external_eq_menu_open: false,
+            external_eq_error: None,
             transition_mode,
             loudness_norm,
             sing_along,
@@ -755,6 +774,7 @@ impl Lyra {
             last_status: -1.0,
             ended_handled: false,
             seek_seq: 0,
+            transport_seq: 0,
             reopened_at: None,
             play_seq: 0,
             last_transition_seq: None,
@@ -1309,12 +1329,34 @@ impl Lyra {
         self.be.set_musicapp_catalog(enabled);
         self.search_cache.clear();
         if enabled {
+            if self.musicapp_playback_fallback {
+                self.show_info_toast(
+                    "Catalog search enabled — non-library tracks routed through Music.app fallback (EQ & app volume).",
+                );
+            } else {
+                self.show_info_toast(
+                    "Catalog search enabled — non-library tracks play natively via MusicKit (no Music.app needed).",
+                );
+            }
+        } else {
             self.show_info_toast(
-                "Experimental Music.app catalog enabled — search uses public iTunes APIs; playlists & custom catalog queues are unsupported.",
+                "Catalog search disabled — MusicKit library-only mode active.",
+            );
+        }
+        self.save_soon();
+    }
+
+    pub fn toggle_musicapp_playback_fallback(&mut self) {
+        self.musicapp_playback_fallback = !self.musicapp_playback_fallback;
+        let enabled = self.musicapp_playback_fallback;
+        self.be.set_musicapp_playback_fallback(enabled);
+        if enabled {
+            self.show_info_toast(
+                "Catalog playback now uses Music.app fallback (native EQ & app-specific volume enabled).",
             );
         } else {
             self.show_info_toast(
-                "Experimental Music.app catalog disabled — MusicKit library-only mode active.",
+                "Catalog playback switched back to native MusicKit (instant start & multi-song queues).",
             );
         }
         self.save_soon();

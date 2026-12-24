@@ -132,6 +132,42 @@ pub struct AudioTraits {
     pub atmos: bool,
 }
 
+/// Explicit available audio format variants reported by MusicKit (`Song.audioVariants`).
+/// These describe formats available for a track, NOT the active playback stream.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum AudioVariant {
+    Lossless,
+    HiResLossless,
+    DolbyAtmos,
+    DolbyAudio,
+    SpatialAudio,
+    LossyStereo,
+}
+
+impl AudioVariant {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Lossless => "Lossless",
+            Self::HiResLossless => "Hi-Res Lossless",
+            Self::DolbyAtmos => "Dolby Atmos",
+            Self::DolbyAudio => "Dolby Audio",
+            Self::SpatialAudio => "Spatial Audio",
+            Self::LossyStereo => "Stereo",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Lossless => "Lossless",
+            Self::HiResLossless => "Hi-Res",
+            Self::DolbyAtmos => "Atmos",
+            Self::DolbyAudio => "Dolby Audio",
+            Self::SpatialAudio => "Spatial",
+            Self::LossyStereo => "Stereo",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum PlaySource {
     Playlist(String),
@@ -183,6 +219,10 @@ pub struct Track {
     pub explicit: bool,
     pub artwork: Option<Artwork>,
     pub traits: AudioTraits,
+    /// Explicit available format variants (e.g. from MusicKit `Song.audioVariants`).
+    /// Never represents the active playback format.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio_variants: Vec<AudioVariant>,
     pub is_music_video: bool,
     /// `composerName`, or the names on the `composers` relationship when that
     /// attribute is absent. Apple publishes no separate songwriter field.
@@ -1237,6 +1277,10 @@ pub trait Catalog: Send + Sync {
     fn station_tracks(&self, _id: &str, _offset: usize) -> Result<StationTracks> {
         Err(Error::Other("station tracks are not available".into()))
     }
+    /// Whether this catalog backend supports creating and appending to user library playlists.
+    fn can_edit_playlists(&self) -> bool {
+        true
+    }
     /// `POST /v1/me/library/playlists`. `description` is omitted when empty.
     /// Tracks are optional (`relationships.tracks`). The returned playlist's id
     /// is the one Apple assigned.
@@ -1413,8 +1457,71 @@ impl EqualizerSettings {
     }
 }
 
+/// Snapshot of an external player's native equalizer (e.g. macOS `Music.app`).
+/// Audio processing happens inside the external player — never inside Lyra.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ExternalEqState {
+    pub enabled: bool,
+    pub current_preset: String,
+    pub presets: Vec<String>,
+    pub preamp: f32,
+    pub bands: [f32; 10],
+    /// True when individual band/preamp writes are safely supported for `current_preset`.
+    pub editable_bands: bool,
+}
+
+/// Features genuinely supported by the active [`Playback`] backend.
+///
+/// Defaults are conservative (`false`) so minimal or black-box backends never
+/// advertise unsupported controls in the UI.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BackendCapabilities {
+    /// Per-application volume slider (`Playback::set_volume`) independent of OS volume.
+    pub per_app_volume: bool,
+    /// Selecting audio output devices (`Playback::output_devices` / `set_output_device`).
+    pub output_device_selection: bool,
+    /// Native Lyra DSP equalizer (`Playback::set_equalizer`).
+    pub equalizer: bool,
+    /// External Music.app native equalizer control (audio processing stays in Music.app).
+    pub external_eq: bool,
+    /// Reports available format metadata (e.g. MusicKit `Song.audioVariants`), NOT active stream quality.
+    pub audio_variant_metadata: bool,
+    /// Sound Check / EBU R128 loudness normalization (`Playback::set_loudness_norm`).
+    pub loudness_norm: bool,
+    /// Real-time vocal attenuation (`Playback::set_sing_along`).
+    pub sing_along: bool,
+    /// Crossfade and AutoMix transitions (`Playback::set_transition_mode`).
+    pub crossfade_automix: bool,
+    /// Arbitrary multi-track custom queue management.
+    pub custom_queue: bool,
+    /// Seeking within the active track (`Playback::seek`).
+    pub seeking: bool,
+}
+
+impl BackendCapabilities {
+    /// Full native DSP pipeline capabilities (Linux `NativePlayback` and `MockPlayback`).
+    pub const fn full() -> Self {
+        Self {
+            per_app_volume: true,
+            output_device_selection: true,
+            equalizer: true,
+            external_eq: false,
+            audio_variant_metadata: false,
+            loudness_norm: true,
+            sing_along: true,
+            crossfade_automix: true,
+            custom_queue: true,
+            seeking: true,
+        }
+    }
+}
+
 /// Lossless-capable playback. Implemented by `lyra_player::NativePlayback`.
 pub trait Playback: Send + Sync {
+    /// Reports features supported by this backend (conservative default: none).
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities::default()
+    }
     /// Opens a session for `track` and starts playing at `start_ms`.
     fn play(&self, track: &Track, pref: PlaybackPref, start_ms: u64) -> Result<StreamQuality>;
     fn pause(&self) -> Result<()>;
@@ -1461,6 +1568,26 @@ pub trait Playback: Send + Sync {
     /// Applies or disables the live 10-band equalizer.
     fn set_equalizer(&self, _eq: &EqualizerSettings) -> Result<()> {
         Err(Error::Other("equalizer unavailable".into()))
+    }
+    /// Reads an external player's native equalizer state (e.g. macOS `Music.app`).
+    fn external_eq_state(&self) -> Result<ExternalEqState> {
+        Err(Error::Other("external equalizer unavailable".into()))
+    }
+    /// Enables or disables an external player's native equalizer.
+    fn set_external_eq_enabled(&self, _enabled: bool) -> Result<()> {
+        Err(Error::Other("external equalizer unavailable".into()))
+    }
+    /// Selects a named preset on an external player's native equalizer.
+    fn set_external_eq_preset(&self, _name: &str) -> Result<()> {
+        Err(Error::Other("external equalizer unavailable".into()))
+    }
+    /// Sets the preamp gain (dB, clamped `-12.0..=12.0`) on an editable external EQ preset.
+    fn set_external_eq_preamp(&self, _db: f32) -> Result<()> {
+        Err(Error::Other("external equalizer band editing unavailable".into()))
+    }
+    /// Sets one band gain (dB, clamped `-12.0..=12.0`, `band` in `0..10`) on an editable external EQ preset.
+    fn set_external_eq_band(&self, _band: usize, _db: f32) -> Result<()> {
+        Err(Error::Other("external equalizer band editing unavailable".into()))
     }
     /// Configures how playback transitions between consecutive tracks.
     fn set_transition_mode(&self, _mode: TransitionMode) -> Result<()> {
@@ -1691,5 +1818,34 @@ mod tests {
                 vocal_level: 1.0,
             }
         );
+    }
+
+    #[test]
+    fn backend_capabilities_default_is_conservative_and_full_enables_all() {
+        let def = BackendCapabilities::default();
+        assert!(!def.per_app_volume);
+        assert!(!def.output_device_selection);
+        assert!(!def.equalizer);
+        assert!(!def.external_eq);
+        assert!(!def.audio_variant_metadata);
+        assert!(!def.loudness_norm);
+        assert!(!def.sing_along);
+        assert!(!def.crossfade_automix);
+        assert!(!def.custom_queue);
+        assert!(!def.seeking);
+
+        let full = BackendCapabilities::full();
+        assert!(full.per_app_volume);
+        assert!(full.output_device_selection);
+        assert!(full.equalizer);
+        assert!(!full.external_eq);
+        assert!(!full.audio_variant_metadata);
+        assert!(full.loudness_norm);
+        assert!(full.sing_along);
+        assert!(full.crossfade_automix);
+        assert!(full.custom_queue);
+        assert!(full.seeking);
+
+        assert_eq!(mock::MockPlayback::default().capabilities(), full);
     }
 }

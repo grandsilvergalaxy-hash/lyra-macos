@@ -21,7 +21,9 @@ impl Lyra {
                 lyra_mpris::Command::Quit => cb.quit(),
                 other => cb.update(move |s, tx| {
                     s.handle_mpris(other);
-                    if s.prefs_save_at.is_some() {
+                    if s.status_wake || s.status_in_flight {
+                        tx.wake_after(Duration::from_millis(120));
+                    } else if s.prefs_save_at.is_some() {
                         tx.wake_after(Duration::from_millis(650));
                     }
                 }),
@@ -39,23 +41,65 @@ impl Lyra {
     }
 
     pub fn handle_mpris(&mut self, cmd: lyra_mpris::Command) {
+        use lyra_core::PlayerState;
+
         match cmd {
             lyra_mpris::Command::Play => {
-                if !self.is_playing() {
+                if self.now.is_some()
+                    && matches!(
+                        self.status.state,
+                        PlayerState::Paused | PlayerState::Playing | PlayerState::Loading
+                    )
+                {
+                    self.resume_playback();
+                } else {
                     self.toggle_play();
                 }
+                self.dirty = true;
+                self.status_wake = true;
             }
             lyra_mpris::Command::Pause => {
-                if self.is_playing() {
-                    self.toggle_play();
+                if self.now.is_some()
+                    && matches!(
+                        self.status.state,
+                        PlayerState::Playing | PlayerState::Loading | PlayerState::Paused
+                    )
+                {
+                    self.pause_playback();
                 }
+                self.dirty = true;
+                self.status_wake = true;
             }
-            lyra_mpris::Command::PlayPause => self.toggle_play(),
-            lyra_mpris::Command::Stop => self.stop_playback(),
-            lyra_mpris::Command::Next => self.next(),
-            lyra_mpris::Command::Previous => self.prev(),
-            lyra_mpris::Command::Seek(offset_us) => self.seek_by(offset_us as f64 / 1000.0),
-            lyra_mpris::Command::SetPosition(pos) => self.seek_ms(pos.as_secs_f64() * 1000.0),
+            lyra_mpris::Command::PlayPause => {
+                self.toggle_play();
+                self.dirty = true;
+                self.status_wake = true;
+            }
+            lyra_mpris::Command::Stop => {
+                self.stop_playback();
+                self.dirty = true;
+                self.status_wake = true;
+            }
+            lyra_mpris::Command::Next => {
+                self.next();
+                self.dirty = true;
+                self.status_wake = true;
+            }
+            lyra_mpris::Command::Previous => {
+                self.prev();
+                self.dirty = true;
+                self.status_wake = true;
+            }
+            lyra_mpris::Command::Seek(offset_us) => {
+                self.seek_by(offset_us as f64 / 1000.0);
+                self.dirty = true;
+                self.status_wake = true;
+            }
+            lyra_mpris::Command::SetPosition(pos) => {
+                self.seek_ms(pos.as_secs_f64() * 1000.0);
+                self.dirty = true;
+                self.status_wake = true;
+            }
             lyra_mpris::Command::SetVolume(vol) => {
                 self.set_volume(vol as f32);
                 self.save_soon();
@@ -178,6 +222,14 @@ impl Lyra {
 
     pub fn sync_mpris(&self) {
         let Some(mpris) = &self.mpris else { return };
+        #[cfg(target_os = "macos")]
+        if self.be.musicapp_playback_active() {
+            self.mpris_art_seq
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            mpris.clear();
+            *self.mpris_art_track.borrow_mut() = None;
+            return;
+        }
         let mut status = self.status.clone();
         status.position =
             Duration::from_millis(self.progress.position_ms(self.clock).max(0.0) as u64);
@@ -197,6 +249,40 @@ impl Lyra {
             self.queue.can_next(),
             self.queue.can_prev(),
         );
+        #[cfg(target_os = "macos")]
+        if !self.sync && !self.be.mock {
+            let cur_id = self.now.as_ref().map(|t| t.id.clone());
+            let changed = *self.mpris_art_track.borrow() != cur_id;
+            if changed {
+                let seq = self
+                    .mpris_art_seq
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                    + 1;
+                *self.mpris_art_track.borrow_mut() = cur_id.clone();
+                mpris.set_artwork_bytes(None, None);
+                if let (Some(track_id), Some(url)) = (
+                    cur_id,
+                    self.now
+                        .as_ref()
+                        .and_then(|t| t.artwork.as_ref())
+                        .map(|a| a.url(600)),
+                ) {
+                    let catalog = self.be.catalog.clone();
+                    let mpris = mpris.clone();
+                    let art_seq = std::sync::Arc::clone(&self.mpris_art_seq);
+                    let _ = rune::task::spawn("mpris-art", move || {
+                        if art_seq.load(std::sync::atomic::Ordering::Acquire) != seq {
+                            return;
+                        }
+                        if let Ok(bytes) = catalog.image(&url)
+                            && art_seq.load(std::sync::atomic::Ordering::Acquire) == seq
+                        {
+                            mpris.set_artwork_bytes(Some(&track_id), Some(&bytes));
+                        }
+                    });
+                }
+            }
+        }
         let repeat = match self.queue.repeat() {
             crate::queue::Repeat::Off => lyra_mpris::RepeatMode::Off,
             crate::queue::Repeat::All => lyra_mpris::RepeatMode::All,
@@ -587,5 +673,283 @@ mod tests {
             "nudge_volume must schedule a prefs.json write"
         );
         assert!(app.dirty, "nudge_volume must mark state dirty");
+    }
+
+    #[test]
+    fn mpris_transport_commands_mark_dirty_wake_status_and_bypass_stale_state() {
+        use std::sync::{Arc, Mutex};
+
+        use lyra_core::{
+            Credentials, DrmAccount, DrmAuthStep, Error, LosslessStatus, Playback, PlaybackPref,
+            PlayerState, PlayerStatus, StreamQuality,
+        };
+
+        #[derive(Default)]
+        struct SpyState {
+            calls: Vec<&'static str>,
+            fail_resume: bool,
+            status_state: PlayerState,
+            position_ms: u64,
+            duration_ms: u64,
+            track_id: Option<String>,
+            transition_seq: u64,
+        }
+
+        #[derive(Clone, Default)]
+        struct SpyPlayback(Arc<Mutex<SpyState>>);
+
+        impl Playback for SpyPlayback {
+            fn play(
+                &self,
+                track: &Track,
+                _pref: PlaybackPref,
+                start_ms: u64,
+            ) -> lyra_core::Result<StreamQuality> {
+                let mut st = self.0.lock().unwrap();
+                st.calls.push("play");
+                st.status_state = PlayerState::Playing;
+                st.position_ms = start_ms;
+                st.duration_ms = track.duration_ms;
+                st.track_id = Some(track.id.clone());
+                Ok(StreamQuality::default())
+            }
+            fn pause(&self) -> lyra_core::Result<()> {
+                let mut st = self.0.lock().unwrap();
+                st.calls.push("pause");
+                st.status_state = PlayerState::Paused;
+                Ok(())
+            }
+            fn resume(&self) -> lyra_core::Result<()> {
+                let mut st = self.0.lock().unwrap();
+                st.calls.push("resume");
+                if st.fail_resume {
+                    return Err(Error::Other("resume failed".into()));
+                }
+                st.status_state = PlayerState::Playing;
+                Ok(())
+            }
+            fn stop(&self) -> lyra_core::Result<()> {
+                let mut st = self.0.lock().unwrap();
+                st.calls.push("stop");
+                st.status_state = PlayerState::Idle;
+                Ok(())
+            }
+            fn seek(&self, position_ms: u64) -> lyra_core::Result<()> {
+                let mut st = self.0.lock().unwrap();
+                st.calls.push("seek");
+                st.position_ms = position_ms;
+                Ok(())
+            }
+            fn set_volume(&self, _volume: u8) -> lyra_core::Result<()> {
+                Ok(())
+            }
+            fn status(&self) -> lyra_core::Result<PlayerStatus> {
+                let st = self.0.lock().unwrap();
+                Ok(PlayerStatus {
+                    state: st.status_state,
+                    position: Duration::from_millis(st.position_ms),
+                    duration: Duration::from_millis(st.duration_ms),
+                    track_id: st.track_id.clone(),
+                    transition_seq: st.transition_seq,
+                    ..Default::default()
+                })
+            }
+            fn prefetch(&self, _upcoming: &[Track], _pref: PlaybackPref) -> lyra_core::Result<()> {
+                Ok(())
+            }
+            fn lossless_status(&self) -> lyra_core::Result<LosslessStatus> {
+                Ok(LosslessStatus::default())
+            }
+            fn drm_sign_in(&self, _id: &str, _pw: &str) -> lyra_core::Result<DrmAuthStep> {
+                Err(Error::Other("unused".into()))
+            }
+            fn drm_submit_code(&self, _code: &str) -> lyra_core::Result<DrmAuthStep> {
+                Err(Error::Other("unused".into()))
+            }
+            fn drm_sign_out(&self) -> lyra_core::Result<()> {
+                Ok(())
+            }
+            fn drm_account(&self) -> lyra_core::Result<DrmAccount> {
+                Err(Error::Other("unused".into()))
+            }
+            fn set_credentials(&self, _creds: &Credentials) -> lyra_core::Result<()> {
+                Ok(())
+            }
+        }
+
+        let track = |id: &str| Track {
+            id: id.into(),
+            title: format!("Song {id}"),
+            duration_ms: 180_000,
+            ..Track::default()
+        };
+
+        let spy = SpyPlayback::default();
+        let mut app = Lyra::new(Backend::with_playback(Arc::new(spy.clone())), Saved::default());
+        app.sync = true;
+        app.play_tracks(vec![track("t1"), track("t2")], crate::queue::Start::Track(0));
+        assert_eq!(app.now.as_ref().map(|t| t.id.as_str()), Some("t1"));
+
+        // Explicit Play must still call resume() even when cached UI state says Playing.
+        app.dirty = false;
+        app.status_wake = false;
+        spy.0.lock().unwrap().calls.clear();
+        app.handle_mpris(lyra_mpris::Command::Play);
+        assert!(app.dirty);
+        assert!(app.status_wake);
+        assert_eq!(spy.0.lock().unwrap().calls, vec!["resume"]);
+
+        // Explicit Pause must still call pause() even when cached UI state says Paused.
+        app.status.state = PlayerState::Paused;
+        app.dirty = false;
+        app.status_wake = false;
+        spy.0.lock().unwrap().calls.clear();
+        app.handle_mpris(lyra_mpris::Command::Pause);
+        assert!(app.dirty);
+        assert!(app.status_wake);
+        assert_eq!(spy.0.lock().unwrap().calls, vec!["pause"]);
+
+        // Next & Previous update the displayed track and request refresh.
+        app.dirty = false;
+        app.status_wake = false;
+        app.handle_mpris(lyra_mpris::Command::Next);
+        assert_eq!(app.now.as_ref().map(|t| t.id.as_str()), Some("t2"));
+        assert!(app.dirty && app.status_wake);
+
+        app.dirty = false;
+        app.status_wake = false;
+        app.handle_mpris(lyra_mpris::Command::Previous);
+        assert_eq!(app.now.as_ref().map(|t| t.id.as_str()), Some("t1"));
+        assert!(app.dirty && app.status_wake);
+
+        // SetPosition updates progress display and wakes status.
+        app.dirty = false;
+        app.status_wake = false;
+        app.handle_mpris(lyra_mpris::Command::SetPosition(Duration::from_secs(45)));
+        assert!((app.progress.position_ms(app.clock) - 45_000.0).abs() < 10.0);
+        assert!(app.dirty && app.status_wake);
+
+        // Failed resume reverts optimistic Playing state back to Paused.
+        app.status.state = PlayerState::Paused;
+        spy.0.lock().unwrap().fail_resume = true;
+        app.handle_mpris(lyra_mpris::Command::Play);
+        assert_eq!(app.status.state, PlayerState::Paused);
+        assert!(app.toast.is_some());
+
+        // External resume while Paused reconciles on status poll.
+        let seq = app.play_seq;
+        let resumed = PlayerStatus {
+            state: PlayerState::Playing,
+            position: Duration::from_secs(46),
+            duration: Duration::from_secs(180),
+            track_id: Some("t1".into()),
+            transition_seq: 0,
+            ..Default::default()
+        };
+        assert!(app.on_status(seq, Ok(resumed)));
+        assert_eq!(app.status.state, PlayerState::Playing);
+    }
+
+    #[test]
+    fn external_transition_seq_advances_displayed_track_without_prefetch() {
+        use lyra_core::{PlayerState, PlayerStatus};
+
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        let t1 = Track {
+            id: "a".into(),
+            title: "First".into(),
+            duration_ms: 120_000,
+            ..Track::default()
+        };
+        let t2 = Track {
+            id: "b".into(),
+            title: "Second".into(),
+            duration_ms: 150_000,
+            ..Track::default()
+        };
+        app.play_tracks(vec![t1, t2], crate::queue::Start::Track(0));
+        assert_eq!(app.now.as_ref().map(|t| t.id.as_str()), Some("a"));
+        let seq = app.play_seq;
+
+        // Baseline poll at transition_seq = 0 on track "a".
+        app.on_status(
+            seq,
+            Ok(PlayerStatus {
+                state: PlayerState::Playing,
+                position: Duration::from_secs(5),
+                duration: Duration::from_secs(120),
+                track_id: Some("a".into()),
+                transition_seq: 0,
+                ..Default::default()
+            }),
+        );
+        // External advance to track "b" with monotonic transition_seq = 1.
+        assert!(app.on_status(
+            seq,
+            Ok(PlayerStatus {
+                state: PlayerState::Playing,
+                position: Duration::from_secs(1),
+                duration: Duration::from_secs(150),
+                track_id: Some("b".into()),
+                transition_seq: 1,
+                ..Default::default()
+            }),
+        ));
+        assert_eq!(app.now.as_ref().map(|t| t.id.as_str()), Some("b"));
+    }
+
+    #[test]
+    fn stale_track_and_transient_ended_during_loading_never_skip_queue() {
+        use lyra_core::{PlayerState, PlayerStatus};
+
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.defer_spawns = true;
+        let mk = |id: &str| Track {
+            id: id.into(),
+            title: format!("Song {id}"),
+            duration_ms: 180_000,
+            ..Track::default()
+        };
+        app.play_tracks(
+            vec![mk("t1"), mk("t2"), mk("t3")],
+            crate::queue::Start::Track(1),
+        );
+        assert_eq!(app.status.state, PlayerState::Loading);
+        assert_eq!(app.now.as_ref().map(|t| t.id.as_str()), Some("t2"));
+        let seq = app.play_seq;
+
+        // Stale poll reporting previous song "t1" with a bumped transition_seq.
+        assert!(!app.on_status(
+            seq,
+            Ok(PlayerStatus {
+                state: PlayerState::Playing,
+                position: Duration::from_secs(42),
+                duration: Duration::from_secs(180),
+                track_id: Some("t1".into()),
+                transition_seq: 1,
+                ..Default::default()
+            }),
+        ));
+        assert_eq!(app.status.state, PlayerState::Loading);
+        assert_eq!(app.now.as_ref().map(|t| t.id.as_str()), Some("t2"));
+        assert_eq!(app.play_seq, seq);
+
+        // Transient Ended (e.g. MusicKit `.stopped` during queue swap).
+        assert!(!app.on_status(
+            seq,
+            Ok(PlayerStatus {
+                state: PlayerState::Ended,
+                position: Duration::ZERO,
+                duration: Duration::from_secs(180),
+                track_id: Some("t2".into()),
+                transition_seq: 0,
+                ..Default::default()
+            }),
+        ));
+        assert_eq!(app.status.state, PlayerState::Loading);
+        assert_eq!(app.now.as_ref().map(|t| t.id.as_str()), Some("t2"));
+        assert_eq!(app.play_seq, seq);
+        assert!(!app.ended_handled);
     }
 }

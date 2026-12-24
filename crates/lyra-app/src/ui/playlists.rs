@@ -12,7 +12,7 @@ use crate::icons;
 use crate::smart_playlist::{RuleField, SmartPlaylist};
 use crate::theme::{self, Theme};
 
-use super::kit::{self, ic};
+use super::kit::{self, ChildOpt, ic};
 use super::{apply_active_row, section_header};
 
 const ART: f32 = 22.0;
@@ -333,18 +333,20 @@ fn playlists_header(s: &Lyra, t: Theme) -> El {
                 tx.focus("sp-name-input", true);
             },
         ))
-        .child(section_action_btn(
-            "playlist-add",
-            &icons::PLUS,
-            12.5,
-            "New Playlist",
-            t,
-            |s: &mut Lyra, tx: &mut Tx| {
-                s.sidebar_overlay = false;
-                s.open_new_playlist(Vec::new());
-                tx.focus("new-playlist-name", true);
-            },
-        ));
+        .child_opt(s.be.catalog.can_edit_playlists().then(|| {
+            section_action_btn(
+                "playlist-add",
+                &icons::PLUS,
+                12.5,
+                "New Playlist",
+                t,
+                |s: &mut Lyra, tx: &mut Tx| {
+                    s.sidebar_overlay = false;
+                    s.open_new_playlist(Vec::new());
+                    tx.focus("new-playlist-name", true);
+                },
+            )
+        }));
     row()
         .key("sec-pl")
         .w_full()

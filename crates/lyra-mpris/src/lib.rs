@@ -2,9 +2,9 @@
 //!
 //! Exposes `org.mpris.MediaPlayer2`, `org.mpris.MediaPlayer2.Player`, and the optional
 //! `org.lyra.Control` interface on the session bus under `org.mpris.MediaPlayer2.lyra` using
-//! `zbus::blocking` (no tokio runtime). On non-Linux targets, compiles to a no-op stub with
-//! the same API.
-#![forbid(unsafe_code)]
+//! `zbus::blocking` (no tokio runtime). On macOS, exposes native Now Playing & media keys
+//! via `MediaPlayer.framework`. On other targets, compiles to a no-op stub with the same API.
+#![cfg_attr(not(target_os = "macos"), forbid(unsafe_code))]
 
 use std::time::Duration;
 
@@ -19,9 +19,14 @@ mod linux;
 #[cfg(target_os = "linux")]
 use linux::PlatformMpris;
 
-#[cfg(any(not(target_os = "linux"), test))]
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+use macos::PlatformMpris;
+
+#[cfg(any(not(any(target_os = "linux", target_os = "macos")), test))]
 mod stub;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 use stub::PlatformMpris;
 
 /// Well-known D-Bus service name registered on the session bus.
@@ -243,6 +248,21 @@ impl Mpris {
     ) {
         self.inner
             .update_control(shuffle, repeat, current, upcoming);
+    }
+
+    /// Supplies encoded artwork image bytes (JPEG/PNG) for platforms that display
+    /// Now Playing artwork directly (macOS `MPNowPlayingInfoCenter`). When
+    /// `expected_track_id` is given, stale fetches for a previous track are dropped.
+    /// No-op on Linux.
+    pub fn set_artwork_bytes(&self, expected_track_id: Option<&str>, bytes: Option<&[u8]>) {
+        self.inner.set_artwork_bytes(expected_track_id, bytes);
+    }
+
+    /// Clears Now Playing metadata and disables system remote commands (used on macOS
+    /// when `Music.app` handles playback so Lyra does not compete for Control Center focus).
+    /// No-op on Linux.
+    pub fn clear(&self) {
+        self.inner.clear();
     }
 }
 

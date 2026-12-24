@@ -2,6 +2,135 @@
 
 <img src="packaging/lyra.svg" width="96" height="96" alt="Lyra icon" />
 
+# Lyra (Unofficial macOS Port)
+
+**An unofficial macOS Apple Silicon port of [Lyra](https://github.com/vekhyat/lyra), bringing native Apple Music playback and catalog search to macOS using Rust, Rune, and MusicKit.**
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=for-the-badge)](LICENSE)
+[![macOS Apple Silicon](https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-1f2937?style=for-the-badge)](#macos-apple-silicon-port)
+[![Upstream Linux](https://img.shields.io/badge/Upstream-vekhyat%2Flyra-FA233B?style=for-the-badge)](https://github.com/vekhyat/lyra)
+
+[macOS Port](#macos-apple-silicon-port) · [Build on macOS](#building-on-macos) · [Limitations](#known-limitations-on-macos) · [Upstream Linux README](#upstream-linux-lyra) · [License & Attribution](#license-and-attribution)
+
+</div>
+
+> [!IMPORTANT]
+> **This repository is an unofficial macOS port of [vekhyat/lyra](https://github.com/vekhyat/lyra).**
+> It is not affiliated with, endorsed by, or supported by Apple Inc. or the original Lyra
+> author (Vekhyat Jain) and contributors. All upstream copyright notices and MIT license
+> terms are preserved in [`LICENSE`](LICENSE) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+> An active Apple Music subscription is required for streaming playback.
+
+---
+
+## macOS Apple Silicon Port
+
+### Supported Platforms & Architectures
+
+| Platform | Architecture | Status |
+|---|---|---|
+| **macOS 14.0+** | Apple Silicon (`aarch64-apple-darwin`) | Unofficial port (build from source; ad-hoc signed locally) |
+| **Linux** | `x86_64` / experimental `aarch64` | Upstream behavior preserved (PipeWire + FairPlay/libhybris) |
+| **Intel macOS / Windows** | `x86_64` | Not tested or supported |
+
+### Implemented macOS Features
+
+- **Native Rust + Metal UI:** Runs Lyra's existing GPU-accelerated [Rune](https://github.com/anomalyco/rune) interface natively on macOS (no Electron, WebKit, or Qt wrapper).
+- **Library browsing & playback (MusicKit, no paid developer account required):**
+  - MusicKit authorization and subscription status checks (`MusicAuthorization`, `MusicSubscription`).
+  - Library browsing (Songs, Albums, Artists, Playlists) with album/playlist artwork resolved via `MusicKit.Artwork`.
+  - Full-song playback and multi-track queues via `ApplicationMusicPlayer.shared`.
+- **Catalog search & direct native playback (no developer token required):**
+  - Optional catalog search backed by the public, unauthenticated iTunes Search/Lookup API (`itunes:song:` IDs).
+  - Direct full-song playback and multi-track queuing of non-library catalog tracks via `ApplicationMusicPlayer.shared` (no temporary playlists and no automatic library modifications).
+  - Automatic playback start when selecting catalog or library tracks, with cancellation guards for rapid track switching.
+- **Native macOS media controls (`crates/lyra-mpris`):**
+  - `MPNowPlayingInfoCenter` metadata, artwork, playback position, and `MPRemoteCommandCenter` media keys / Control Center support (automatically cleared when Music.app fallback is active to avoid competing media sessions).
+- **Available format badges:**
+  - Displays format badges (`Lossless`, `Dolby Atmos`, etc.) when returned by MusicKit's `Song.audioVariants` metadata. These represent *available* formats, **not** a verified active stream codec, bit depth, or sample rate.
+- **Optional Music.app fallback & native EQ (`crates/lyra-musicapp`):**
+  - Opt-in toggle in Settings to route catalog playback through `Music.app` via Apple Events (`osascript`) and LaunchServices URLs.
+  - When Music.app mode is active, exposes Music.app's native equalizer (enable/disable, presets, and Manual band/preamp controls) and app-specific volume.
+- **Upstream Linux updater disabled on macOS:**
+  - Automatic checks, background polling, notifications, manual checks, downloads, restarts, and the Settings Software Update card are all disabled at both the backend (`UPSTREAM_UPDATES_SUPPORTED`) and UI layers on macOS.
+  - Upstream Linux updater behavior remains unchanged on Linux.
+
+### Building on macOS
+
+No paid Apple Developer membership or full `Xcode.app` is required for local builds.
+
+#### Prerequisites
+
+- Apple Silicon Mac running **macOS 14.0 or newer**
+- **Xcode Command Line Tools** (`xcode-select --install`) providing `swiftc`, `codesign`, and macOS SDK frameworks (`MusicKit`, `MediaPlayer`, `AppKit`, `Foundation`)
+- **Rust toolchain** via `rustup` (edition 2024; see [`rust-toolchain.toml`](rust-toolchain.toml) for the upstream pinned version)
+
+#### Build & Launch
+
+```bash
+# Release build and ad-hoc sign dist/Lyra.app (default)
+bash scripts/build-macos.sh
+
+# Fast debug build
+LYRA_PROFILE=debug bash scripts/build-macos.sh
+
+# Launch with live MusicKit
+open dist/Lyra.app
+
+# Launch offline mock mode (no Apple Music account needed)
+dist/Lyra.app/Contents/MacOS/lyra --mock
+```
+
+> [!NOTE]
+> `scripts/build-macos.sh` produces an **ad-hoc signed** bundle (`codesign --sign -`, `TeamIdentifier=not set`). It is **not** notarized or signed with a Developer ID certificate, so it is intended for local source builds on your own Mac rather than Gatekeeper-verified binary distribution.
+
+### Known Limitations on macOS
+
+- **No paid developer token features:** Home, New, Radio, Made for You, Recently Played, synced Lyrics, catalog playlists, and Add to Library are unavailable without a MusicKit developer token.
+- **Playlist editing unavailable:** Adding songs to playlists and creating new playlists are **disabled and hidden** in native macOS MusicKit mode because Apple marks `MusicLibrary` write APIs unavailable on macOS (`@available(macOS, unavailable)`) and Apple Music API playlist writes require a paid developer token. Manage playlists directly in `Music.app`.
+- **No raw PCM / DSP access in MusicKit mode:** `ApplicationMusicPlayer` plays DRM-protected streams as a black box. Lyra's 10-band equalizer, Sing-Along vocal reduction, AutoMix, Sound Check DSP, OpenJOC Dolby Atmos binaural rendering, output device picker, offline encrypted catalog downloads, and active codec/sample-rate telemetry are unavailable in MusicKit mode.
+- **No in-app volume slider in MusicKit mode:** MusicKit on macOS exposes no per-player volume API, so Lyra displays a non-interactive system-volume indicator instead of modifying macOS system volume. (Music.app fallback mode supports Music.app's app-specific volume and native EQ.)
+- **Lossless playback is not independently verified:** Although Apple Music may report lossless availability via `audioVariants`, native MusicKit does not expose the active stream's actual codec, bit depth, or sample rate (iTunes Search results do not include `audioVariants` either).
+- **Cloud-only uploaded/matched tracks:** Some non-downloaded uploaded/matched library tracks may fail to stream in `ApplicationMusicPlayer` with `MPMusicPlayerControllerErrorDomain Code=6`.
+- **Cached ephemeral artwork URLs:** MusicKit returns transient `musicKit://artwork/transient/...` URLs valid only for the current process; cached startup lists refresh once MusicKit reloads your library.
+- **No automatic updates:** The upstream Linux updater is disabled because installing Linux builds would break this port.
+
+### Updating Manually on macOS
+
+Because the upstream Linux updater is disabled on macOS, update by pulling the latest source changes and rebuilding:
+
+```bash
+git pull
+bash scripts/build-macos.sh
+```
+
+A macOS-specific updater pointing to this port's own releases may be considered later once signing and distribution are finalized.
+
+### Troubleshooting
+
+- **Missing `swiftc` or framework errors:** Run `xcode-select --install` and verify `swiftc --version` works.
+- **Toolchain mismatch (`rust-toolchain.toml`):** If `rustup` tries to download the pinned upstream toolchain (`1.99.1`) when you already have a compatible newer stable toolchain installed, run with `RUSTUP_TOOLCHAIN=stable`.
+- **Apple Music permission prompt missing or denied:** Open **System Settings → Privacy & Security → Media & Apple Music** and ensure `Lyra` is allowed.
+- **Music.app fallback Automation error (`-1743`):** Open **System Settings → Privacy & Security → Automation** and allow `Lyra` to control **Music**.
+- **Music.app not running (`-600`):** Open `Music.app` or let LaunchServices launch it before using Music.app fallback or Music.app EQ controls.
+- **Playback test note:** `ApplicationMusicPlayer` requires a `.app` bundle with `Info.plist` and an AppKit runloop, so the live MusicKit smoke test is `#[ignore]` in bare `cargo test` runs.
+- **Detailed technical notes:** See [`MACOS_PORT.md`](MACOS_PORT.md).
+
+### License and Attribution
+
+- This project is distributed under the **MIT License** — see [`LICENSE`](LICENSE) (Copyright © 2026 Vekhyat Jain and contributors).
+- Original upstream project: **[vekhyat/lyra](https://github.com/vekhyat/lyra)** by Vekhyat Jain and contributors.
+- Additional third-party notices and licenses are preserved in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and [`android/NOTICE`](android/NOTICE).
+- **Privacy note:** Local builds do not bundle developer tokens, private keys, or Apple Music credentials. Authorization is handled directly by macOS frameworks.
+
+---
+
+## Upstream Linux Lyra
+
+Below is the original upstream README preserved for Linux users and contributors.
+
+<div align="center">
+
 # Lyra: lossless Apple Music for Linux
 
 **A native Apple Music app for Linux with Hi-Res Lossless audio.**

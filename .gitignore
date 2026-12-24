@@ -4,6 +4,18 @@
 /.installer-stage/
 /android/stubs/out/
 *.AppImage
+*.dmg
+*.log
+.build/
+DerivedData/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+
+# Signing keys and certificates (never commit)
+*.p8
+*.p12
+*.cer
+*.mobileprovision
 
 # Headless UI renders
 /crates/lyra-app/snaps/

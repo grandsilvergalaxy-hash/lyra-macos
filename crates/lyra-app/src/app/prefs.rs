@@ -122,6 +122,10 @@ pub struct Saved {
     /// search (iTunes Search/Lookup) and verified album-context playback. Default: false.
     #[serde(default)]
     pub musicapp_catalog: bool,
+    /// macOS only: opt-in fallback routing `itunes:` catalog playback through `Music.app`
+    /// (enables Music.app native EQ & per-app volume). Default: false (native MusicKit).
+    #[serde(default)]
+    pub musicapp_playback_fallback: bool,
     pub reduce_motion: bool,
     /// Opaque chrome instead of Liquid Glass (also follows the system setting).
     pub reduce_transparency: bool,
@@ -207,6 +211,7 @@ impl Default for Saved {
             media_cache_gib: 2,
             offline_mode: false,
             musicapp_catalog: false,
+            musicapp_playback_fallback: false,
             reduce_motion: false,
             reduce_transparency: false,
             appearance: Appearance::Dark,
@@ -265,6 +270,7 @@ impl Lyra {
             media_cache_gib: self.media_cache_gib,
             offline_mode: self.offline_mode,
             musicapp_catalog: self.musicapp_catalog,
+            musicapp_playback_fallback: self.musicapp_playback_fallback,
             reduce_motion: self.reduce_motion,
             reduce_transparency: self.reduce_transparency,
             appearance: self.appearance,
@@ -385,6 +391,7 @@ pub fn saved_from_value(value: &serde_json::Value) -> Saved {
         media_cache_gib: field!(media_cache_gib).min(10),
         offline_mode: field!(offline_mode),
         musicapp_catalog: field!(musicapp_catalog),
+        musicapp_playback_fallback: field!(musicapp_playback_fallback),
         reduce_motion: field!(reduce_motion),
         reduce_transparency: field!(reduce_transparency),
         appearance: field!(appearance),

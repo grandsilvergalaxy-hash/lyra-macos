@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 import MusicKit
 
@@ -86,6 +87,32 @@ private func hasCatalogId(_ song: Song) -> Bool {
     return obj["catalogId"] != nil
 }
 
+private func encodeAudioVariants(_ variants: [MusicKit.AudioVariant]?) -> [String] {
+    guard #available(macOS 14.2, *), let variants, !variants.isEmpty else {
+        return []
+    }
+    var out: [String] = []
+    for variant in variants {
+        switch variant {
+        case .lossless:
+            out.append("lossless")
+        case .highResolutionLossless:
+            out.append("hi-res-lossless")
+        case .dolbyAtmos:
+            out.append("dolby-atmos")
+        case .dolbyAudio:
+            out.append("dolby-audio")
+        case .spatialAudio:
+            out.append("spatial-audio")
+        case .lossyStereo:
+            out.append("lossy-stereo")
+        @unknown default:
+            break
+        }
+    }
+    return out
+}
+
 private func encodeSong(_ song: Song, fallbackAlbum: String? = nil, fallbackAlbumId: String? = nil) -> [String: Any] {
     var dict: [String: Any] = [
         "id": song.id.rawValue,
@@ -111,6 +138,12 @@ private func encodeSong(_ song: Song, fallbackAlbum: String? = nil, fallbackAlbu
     if let added = song.libraryAddedDate {
         dict["date_added"] = ISO8601DateFormatter().string(from: added)
     }
+    if #available(macOS 14.2, *) {
+        let variants = encodeAudioVariants(song.audioVariants)
+        if !variants.isEmpty {
+            dict["audio_variants"] = variants
+        }
+    }
     return dict
 }
 
@@ -135,12 +168,19 @@ private func encodeAlbum(_ album: Album, includeTracks: Bool = false) -> [String
     }
     if includeTracks, let tracks = album.tracks {
         var encoded: [[String: Any]] = []
+        var sharedVariants: Set<String>?
         for track in tracks {
             if case .song(let song) = track {
-                encoded.append(encodeSong(song, fallbackAlbum: album.title, fallbackAlbumId: album.id.rawValue))
+                let songDict = encodeSong(song, fallbackAlbum: album.title, fallbackAlbumId: album.id.rawValue)
+                let vs = Set((songDict["audio_variants"] as? [String]) ?? [])
+                sharedVariants = sharedVariants.map { $0.intersection(vs) } ?? vs
+                encoded.append(songDict)
             }
         }
         dict["tracks"] = encoded
+        if let shared = sharedVariants, !shared.isEmpty {
+            dict["audio_variants"] = Array(shared).sorted()
+        }
     }
     return dict
 }
@@ -180,13 +220,47 @@ private func encodePlaylist(_ playlist: Playlist, includeTracks: Bool = false) -
     return dict
 }
 
-// Tracks the last error message from playback commands so status reports it accurately.
+// Tracks the last error message from playback commands, suppresses premature
+// `.paused`/`.stopped` reports while a new play request is transitioning, and
+// guards against rapid superseded calls racing inside ApplicationMusicPlayer.
 private final class PlaybackMeta: @unchecked Sendable {
     static let shared = PlaybackMeta()
     private let lock = NSLock()
     var lastError: String?
     var lastTrackId: String?
     var lastDurationMs: UInt64 = 0
+    var playGen: UInt64 = 0
+    var isStartingPlay: Bool = false
+
+    func nextPlayGen(startingPlay: Bool = false) -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        playGen &+= 1
+        lastError = nil
+        isStartingPlay = startingPlay
+        return playGen
+    }
+
+    func isCurrentPlayGen(_ gen: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return playGen == gen
+    }
+
+    func clearStartingPlay(gen: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        if playGen == gen {
+            isStartingPlay = false
+        }
+    }
+
+    func bumpPlayGen() {
+        lock.lock()
+        defer { lock.unlock() }
+        playGen &+= 1
+        isStartingPlay = false
+    }
 
     func set(trackId: String?, durationMs: UInt64, error: String?) {
         lock.lock()
@@ -194,18 +268,149 @@ private final class PlaybackMeta: @unchecked Sendable {
         lastTrackId = trackId
         lastDurationMs = durationMs
         lastError = error
+        isStartingPlay = false
     }
 
     func setError(_ error: String?) {
         lock.lock()
         defer { lock.unlock() }
         lastError = error
+        isStartingPlay = false
     }
 
-    func snapshot() -> (trackId: String?, durationMs: UInt64, error: String?) {
+    func setErrorIfCurrent(gen: UInt64, error: String?) {
         lock.lock()
         defer { lock.unlock() }
-        return (lastTrackId, lastDurationMs, lastError)
+        if playGen == gen {
+            lastError = error
+            isStartingPlay = false
+        }
+    }
+
+    func setIfCurrent(gen: UInt64, trackId: String?, durationMs: UInt64, error: String?) {
+        lock.lock()
+        defer { lock.unlock() }
+        if playGen == gen {
+            lastTrackId = trackId
+            lastDurationMs = durationMs
+            lastError = error
+            isStartingPlay = false
+        }
+    }
+
+    func snapshot() -> (trackId: String?, durationMs: UInt64, error: String?, isStartingPlay: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (lastTrackId, lastDurationMs, lastError, isStartingPlay)
+    }
+}
+
+// Event-driven wait for ApplicationMusicPlayer to leave its transitional `.paused`/`.stopped`
+// state right after `play()` returns. Uses Combine's `state.objectWillChange` with bounded
+// timeout and cancellation via `playGen` — no fixed delays and no repeated `play()` calls.
+private final class ResumeOnce: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+    private var cancellable: AnyCancellable?
+    private let continuation: CheckedContinuation<Void, Never>
+
+    init(_ continuation: CheckedContinuation<Void, Never>) {
+        self.continuation = continuation
+    }
+
+    func setCancellable(_ c: AnyCancellable) {
+        lock.lock()
+        let alreadyDone = done
+        if !alreadyDone {
+            cancellable = c
+        }
+        lock.unlock()
+        if alreadyDone {
+            c.cancel()
+        }
+    }
+
+    func finish() {
+        lock.lock()
+        guard !done else {
+            lock.unlock()
+            return
+        }
+        done = true
+        let c = cancellable
+        cancellable = nil
+        lock.unlock()
+        c?.cancel()
+        continuation.resume()
+    }
+}
+
+private func waitForPlayingTransition(gen: UInt64, timeoutSecs: TimeInterval = 2.0) async {
+    let player = ApplicationMusicPlayer.shared
+    if player.state.playbackStatus == .playing || !PlaybackMeta.shared.isCurrentPlayGen(gen) {
+        return
+    }
+    await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+        let once = ResumeOnce(cont)
+        let cancellable = player.state.objectWillChange.sink { _ in
+            DispatchQueue.main.async {
+                if player.state.playbackStatus == .playing || !PlaybackMeta.shared.isCurrentPlayGen(gen) {
+                    once.finish()
+                }
+            }
+        }
+        once.setCancellable(cancellable)
+        // Re-check after subscribing to close any race between the pre-check and sink setup.
+        if player.state.playbackStatus == .playing || !PlaybackMeta.shared.isCurrentPlayGen(gen) {
+            once.finish()
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeoutSecs) {
+            once.finish()
+        }
+    }
+}
+
+private func prepareAndPlay(
+    queue: ApplicationMusicPlayer.Queue,
+    song: Song,
+    trackId: String,
+    durationFallbackMs: UInt64,
+    startMs: UInt64,
+    gen: UInt64,
+    errorSuffix: String = ""
+) async -> String? {
+    do {
+        guard PlaybackMeta.shared.isCurrentPlayGen(gen) else {
+            return nil
+        }
+        let player = ApplicationMusicPlayer.shared
+        player.queue = queue
+        try await player.prepareToPlay()
+        guard PlaybackMeta.shared.isCurrentPlayGen(gen) else {
+            return nil
+        }
+        if startMs > 0 {
+            player.playbackTime = Double(startMs) / 1000.0
+        }
+        try await player.play()
+        guard PlaybackMeta.shared.isCurrentPlayGen(gen) else {
+            return nil
+        }
+        await waitForPlayingTransition(gen: gen)
+        guard PlaybackMeta.shared.isCurrentPlayGen(gen) else {
+            return nil
+        }
+        let dur = song.duration.map { UInt64(max(0, ($0 * 1000.0).rounded())) } ?? durationFallbackMs
+        PlaybackMeta.shared.setIfCurrent(gen: gen, trackId: trackId, durationMs: dur, error: nil)
+        return nil
+    } catch {
+        guard PlaybackMeta.shared.isCurrentPlayGen(gen) else {
+            return nil
+        }
+        let msg = formatPlaybackError(error, song: song) + errorSuffix
+        PlaybackMeta.shared.setErrorIfCurrent(gen: gen, error: msg)
+        return msg
     }
 }
 
@@ -481,38 +686,92 @@ private func formatPlaybackError(_ error: Error, song: Song) -> String {
 public func lyra_mk_play_song(_ idPtr: UnsafePointer<CChar>?, _ startMs: UInt64) -> UnsafeMutablePointer<CChar>? {
     guard let idPtr else { return dupCString("missing song id") }
     let targetId = String(cString: idPtr)
+    let gen = PlaybackMeta.shared.nextPlayGen(startingPlay: true)
     let errMsg: String? = runBlocking {
         do {
             var req = MusicLibraryRequest<Song>()
             req.filter(matching: \.id, equalTo: MusicItemID(targetId))
             req.limit = 1
             let resp = try await req.response()
+            guard PlaybackMeta.shared.isCurrentPlayGen(gen) else {
+                return nil
+            }
             guard let song = resp.items.first else {
                 let msg = "Track \"\(targetId)\" is not in your Apple Music library. Playing arbitrary catalog tracks requires a MusicKit developer token."
-                PlaybackMeta.shared.setError(msg)
+                PlaybackMeta.shared.setErrorIfCurrent(gen: gen, error: msg)
                 return msg
             }
-            let player = ApplicationMusicPlayer.shared
-            player.queue = [song]
-            do {
-                try await player.prepareToPlay()
-                if startMs > 0 {
-                    player.playbackTime = Double(startMs) / 1000.0
-                }
-                try await player.play()
-            } catch {
-                let msg = formatPlaybackError(error, song: song)
-                PlaybackMeta.shared.setError(msg)
-                return msg
-            }
-            let durationMs = song.duration.map { UInt64(max(0, ($0 * 1000.0).rounded())) } ?? 0
-            PlaybackMeta.shared.set(trackId: song.id.rawValue, durationMs: durationMs, error: nil)
-            return nil
+            return await prepareAndPlay(
+                queue: [song],
+                song: song,
+                trackId: song.id.rawValue,
+                durationFallbackMs: 0,
+                startMs: startMs,
+                gen: gen
+            )
         } catch {
+            guard PlaybackMeta.shared.isCurrentPlayGen(gen) else {
+                return nil
+            }
             let msg = error.localizedDescription
-            PlaybackMeta.shared.setError(msg)
+            PlaybackMeta.shared.setErrorIfCurrent(gen: gen, error: msg)
             return msg
         }
+    }
+    return errMsg.map(dupCString)
+}
+
+@_cdecl("lyra_mk_play_catalog_song")
+public func lyra_mk_play_catalog_song(
+    _ catalogIdPtr: UnsafePointer<CChar>?,
+    _ titlePtr: UnsafePointer<CChar>?,
+    _ artistPtr: UnsafePointer<CChar>?,
+    _ albumPtr: UnsafePointer<CChar>?,
+    _ durationMs: UInt64,
+    _ startMs: UInt64
+) -> UnsafeMutablePointer<CChar>? {
+    guard let catalogIdPtr else { return dupCString("missing catalog song id") }
+    let catalogId = String(cString: catalogIdPtr)
+    guard !catalogId.isEmpty, catalogId.allSatisfy({ $0.isASCII && $0.isNumber }) else {
+        return dupCString("invalid catalog song id")
+    }
+    let title = titlePtr.map { String(cString: $0) } ?? ""
+    let artist = artistPtr.map { String(cString: $0) } ?? ""
+    let album = albumPtr.map { String(cString: $0) } ?? ""
+    let songJSON: [String: Any] = [
+        "id": catalogId,
+        "type": "songs",
+        "attributes": [
+            "name": title,
+            "artistName": artist,
+            "albumName": album,
+            "durationInMillis": durationMs,
+            "playParams": [
+                "id": catalogId,
+                "kind": "song",
+            ],
+        ],
+    ]
+    let song: Song
+    do {
+        let data = try JSONSerialization.data(withJSONObject: songJSON)
+        song = try JSONDecoder().decode(Song.self, from: data)
+    } catch {
+        let msg = "Failed to decode catalog song metadata: \(error.localizedDescription)"
+        PlaybackMeta.shared.setError(msg)
+        return dupCString(msg)
+    }
+    let gen = PlaybackMeta.shared.nextPlayGen(startingPlay: true)
+    let errMsg: String? = runBlocking {
+        await prepareAndPlay(
+            queue: [song],
+            song: song,
+            trackId: catalogId,
+            durationFallbackMs: durationMs,
+            startMs: startMs,
+            gen: gen,
+            errorSuffix: " You can enable Music.app playback fallback in Settings if needed."
+        )
     }
     return errMsg.map(dupCString)
 }
@@ -530,10 +789,13 @@ public func lyra_mk_play_queue(
         return dupCString("missing or invalid queue song IDs")
     }
     let idx = max(0, min(Int(startIndex), ids.count - 1))
+    let gen = PlaybackMeta.shared.nextPlayGen(startingPlay: true)
     let errMsg: String? = runBlocking {
         var resolved: [Song] = []
-        var firstError: String?
         for songId in ids {
+            guard PlaybackMeta.shared.isCurrentPlayGen(gen) else {
+                return nil
+            }
             var req = MusicLibraryRequest<Song>()
             req.filter(matching: \.id, equalTo: MusicItemID(songId))
             req.limit = 1
@@ -541,47 +803,50 @@ public func lyra_mk_play_queue(
                 resolved.append(song)
             }
         }
+        guard PlaybackMeta.shared.isCurrentPlayGen(gen) else {
+            return nil
+        }
         guard !resolved.isEmpty else {
             let msg = "No matching library tracks were found for this queue."
-            PlaybackMeta.shared.setError(msg)
+            PlaybackMeta.shared.setErrorIfCurrent(gen: gen, error: msg)
             return msg
         }
         let startSong = resolved[min(idx, resolved.count - 1)]
-        let player = ApplicationMusicPlayer.shared
-        player.queue = ApplicationMusicPlayer.Queue(for: resolved, startingAt: startSong)
-        do {
-            try await player.prepareToPlay()
-            if startMs > 0 {
-                player.playbackTime = Double(startMs) / 1000.0
-            }
-            try await player.play()
-            let durationMs = startSong.duration.map { UInt64(max(0, ($0 * 1000.0).rounded())) } ?? 0
-            PlaybackMeta.shared.set(trackId: startSong.id.rawValue, durationMs: durationMs, error: nil)
-            return nil
-        } catch {
-            firstError = formatPlaybackError(error, song: startSong)
-            PlaybackMeta.shared.setError(firstError)
-            return firstError
-        }
+        return await prepareAndPlay(
+            queue: ApplicationMusicPlayer.Queue(for: resolved, startingAt: startSong),
+            song: startSong,
+            trackId: startSong.id.rawValue,
+            durationFallbackMs: 0,
+            startMs: startMs,
+            gen: gen
+        )
     }
     return errMsg.map(dupCString)
 }
 
 @_cdecl("lyra_mk_pause")
 public func lyra_mk_pause() {
+    PlaybackMeta.shared.bumpPlayGen()
     ApplicationMusicPlayer.shared.pause()
 }
 
 @_cdecl("lyra_mk_resume")
 public func lyra_mk_resume() -> UnsafeMutablePointer<CChar>? {
+    let gen = PlaybackMeta.shared.nextPlayGen()
     let errMsg: String? = runBlocking {
         do {
+            guard PlaybackMeta.shared.isCurrentPlayGen(gen) else {
+                return nil
+            }
             try await ApplicationMusicPlayer.shared.play()
-            PlaybackMeta.shared.setError(nil)
+            PlaybackMeta.shared.setErrorIfCurrent(gen: gen, error: nil)
             return nil
         } catch {
+            guard PlaybackMeta.shared.isCurrentPlayGen(gen) else {
+                return nil
+            }
             let msg = error.localizedDescription
-            PlaybackMeta.shared.setError(msg)
+            PlaybackMeta.shared.setErrorIfCurrent(gen: gen, error: msg)
             return msg
         }
     }
@@ -590,6 +855,7 @@ public func lyra_mk_resume() -> UnsafeMutablePointer<CChar>? {
 
 @_cdecl("lyra_mk_stop")
 public func lyra_mk_stop() {
+    PlaybackMeta.shared.bumpPlayGen()
     ApplicationMusicPlayer.shared.stop()
     PlaybackMeta.shared.set(trackId: nil, durationMs: 0, error: nil)
 }
@@ -606,6 +872,8 @@ public func lyra_mk_status_json() -> UnsafeMutablePointer<CChar> {
     let state: String
     if meta.error != nil && player.state.playbackStatus != .playing {
         state = "error"
+    } else if meta.isStartingPlay && (player.state.playbackStatus == .paused || player.state.playbackStatus == .stopped) {
+        state = "loading"
     } else {
         switch player.state.playbackStatus {
         case .playing:

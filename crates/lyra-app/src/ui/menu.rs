@@ -159,11 +159,11 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
                 v.push(item("station", "Create Station"));
             }
             push_nav_links(s, &mut v, track);
-            v.extend([
-                Line::Sep,
-                item("add", "Add to Playlist"),
-                item("info", "Get Info"),
-            ]);
+            v.push(Line::Sep);
+            if s.be.catalog.can_edit_playlists() {
+                v.push(item("add", "Add to Playlist"));
+            }
+            v.push(item("info", "Get Info"));
             if let Some((pid, i)) = playlist
                 && s.can_reorder(pid)
             {
@@ -201,7 +201,9 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
             }) {
                 v.extend([Line::Sep, item("artist", "Go to Artist")]);
             }
-            v.extend([Line::Sep, item("add", "Add to Playlist")]);
+            if s.be.catalog.can_edit_playlists() {
+                v.extend([Line::Sep, item("add", "Add to Playlist")]);
+            }
             push_library_share(
                 s,
                 &mut v,

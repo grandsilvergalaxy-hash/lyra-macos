@@ -23,6 +23,13 @@ use crate::setup::{CopyError, Progress, stream_verified};
 
 pub const REPO: &str = "vekhyat/lyra";
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
+/// Whether the upstream Linux release updater (`vekhyat/lyra`) is supported on this platform.
+///
+/// Disabled on macOS because this unofficial port diverges from upstream Linux releases.
+/// A future macOS-specific update provider should be wired through a separate provider hook
+/// rather than re-enabling this upstream updater.
+pub const UPSTREAM_UPDATES_SUPPORTED: bool = !cfg!(target_os = "macos");
+const MACOS_DISABLED_MSG: &str = "Upstream Linux updates are disabled on macOS.";
 const LATEST_URL: &str = "https://api.github.com/repos/vekhyat/lyra/releases/latest";
 const DOWNLOAD_PREFIX: &str = "https://github.com/vekhyat/lyra/releases/download/";
 const RELEASE_PAGE_PREFIX: &str = "https://github.com/vekhyat/lyra/releases/";
@@ -203,6 +210,9 @@ pub enum Install {
 
 impl Install {
     pub fn detect() -> Install {
+        if !UPSTREAM_UPDATES_SUPPORTED {
+            return Install::Unmanaged;
+        }
         if let Some(path) = std::env::var_os("APPIMAGE").map(PathBuf::from)
             && path.is_file()
         {
@@ -282,6 +292,9 @@ impl Release {
 
 /// The newest published release, when it is newer than this build.
 pub fn check() -> Result<Option<Release>, String> {
+    if !UPSTREAM_UPDATES_SUPPORTED {
+        return Err(MACOS_DISABLED_MSG.into());
+    }
     let mut response = updater_agent()
         .get(LATEST_URL)
         .header("Accept", "application/vnd.github+json")
@@ -375,6 +388,9 @@ pub fn newer(current: &str, latest: &str) -> bool {
 /// Downloads the release's package for `install`, checks it against `SHA256SUMS`, and puts
 /// it in place. The running Lyra keeps working until it is restarted.
 pub fn apply(release: &Release, install: &Install, progress: &Progress) -> Result<(), String> {
+    if !UPSTREAM_UPDATES_SUPPORTED {
+        return Err(MACOS_DISABLED_MSG.into());
+    }
     if !is_valid_version_tag(&release.version) {
         return Err("Invalid release version.".into());
     }
@@ -988,6 +1004,9 @@ fn download(url: &str, out: &mut File, expected: &str, progress: &Progress) -> R
 /// Starts the updated Lyra, which waits for this process to exit (Rune's relaunch wait)
 /// before it opens its window. The caller then quits.
 pub fn start_updated(install: &Install) -> Result<(), String> {
+    if !UPSTREAM_UPDATES_SUPPORTED {
+        return Err(MACOS_DISABLED_MSG.into());
+    }
     let program = match install {
         Install::AppImage(path) => path.clone(),
         Install::Prefix(prefix) => prefix.join("lib/lyra/lyra"),

@@ -13,6 +13,7 @@ use lyra_core::{Catalog, Credentials, Playback};
 #[cfg(all(feature = "real", target_os = "macos"))]
 struct HybridState {
     enabled: AtomicBool,
+    musicapp_fallback: AtomicBool,
     musicapp_active: AtomicBool,
     musicapp_pb: lyra_musicapp::MusicAppPlayback,
 }
@@ -171,6 +172,24 @@ impl Catalog for HybridCatalog {
     fn station_tracks(&self, id: &str, offset: usize) -> lyra_core::Result<lyra_core::StationTracks> {
         self.musickit.station_tracks(id, offset)
     }
+
+    fn can_edit_playlists(&self) -> bool {
+        self.musickit.can_edit_playlists()
+    }
+
+    fn create_library_playlist(
+        &self,
+        name: &str,
+        description: Option<&str>,
+        tracks: &[lyra_core::Track],
+    ) -> lyra_core::Result<lyra_core::Playlist> {
+        self.musickit
+            .create_library_playlist(name, description, tracks)
+    }
+
+    fn add_playlist_tracks(&self, id: &str, tracks: &[lyra_core::Track]) -> lyra_core::Result<()> {
+        self.musickit.add_playlist_tracks(id, tracks)
+    }
 }
 
 /// Hybrid macOS playback: routes library tracks to `MusicKit` (`ApplicationMusicPlayer`)
@@ -186,12 +205,21 @@ struct HybridPlayback {
 impl HybridPlayback {
     fn use_musicapp(&self) -> bool {
         self.state.enabled.load(Ordering::Acquire)
+            && self.state.musicapp_fallback.load(Ordering::Acquire)
             && self.state.musicapp_active.load(Ordering::Acquire)
     }
 }
 
 #[cfg(all(feature = "real", target_os = "macos"))]
 impl Playback for HybridPlayback {
+    fn capabilities(&self) -> lyra_core::BackendCapabilities {
+        if self.use_musicapp() {
+            self.state.musicapp_pb.capabilities()
+        } else {
+            self.musickit.capabilities()
+        }
+    }
+
     fn play(
         &self,
         track: &lyra_core::Track,
@@ -201,8 +229,15 @@ impl Playback for HybridPlayback {
         if lyra_musicapp::is_itunes_id(&track.id) {
             if !self.state.enabled.load(Ordering::Acquire) {
                 return Err(lyra_core::Error::Other(
-                    "Enable Experimental catalog playback (Music.app) in Settings to play non-library catalog tracks.".into(),
+                    "Enable Catalog search (iTunes API) in Settings to play non-library catalog tracks.".into(),
                 ));
+            }
+            if !self.state.musicapp_fallback.load(Ordering::Acquire) {
+                self.state.musicapp_pb.cancel_pending();
+                if self.state.musicapp_active.swap(false, Ordering::AcqRel) {
+                    let _ = self.state.musicapp_pb.stop();
+                }
+                return self.musickit.play(track, pref, start_ms);
             }
             let _ = self.musickit.pause();
             self.state.musicapp_active.store(true, Ordering::Release);
@@ -310,6 +345,56 @@ impl Playback for HybridPlayback {
         self.musickit.set_equalizer(eq)
     }
 
+    fn external_eq_state(&self) -> lyra_core::Result<lyra_core::ExternalEqState> {
+        if self.use_musicapp() {
+            self.state.musicapp_pb.external_eq_state()
+        } else {
+            Err(lyra_core::Error::Other(
+                "Music.app equalizer is only available when Music.app is the active playback backend.".into(),
+            ))
+        }
+    }
+
+    fn set_external_eq_enabled(&self, enabled: bool) -> lyra_core::Result<()> {
+        if self.use_musicapp() {
+            self.state.musicapp_pb.set_external_eq_enabled(enabled)
+        } else {
+            Err(lyra_core::Error::Other(
+                "Music.app equalizer is only available when Music.app is the active playback backend.".into(),
+            ))
+        }
+    }
+
+    fn set_external_eq_preset(&self, name: &str) -> lyra_core::Result<()> {
+        if self.use_musicapp() {
+            self.state.musicapp_pb.set_external_eq_preset(name)
+        } else {
+            Err(lyra_core::Error::Other(
+                "Music.app equalizer is only available when Music.app is the active playback backend.".into(),
+            ))
+        }
+    }
+
+    fn set_external_eq_preamp(&self, db: f32) -> lyra_core::Result<()> {
+        if self.use_musicapp() {
+            self.state.musicapp_pb.set_external_eq_preamp(db)
+        } else {
+            Err(lyra_core::Error::Other(
+                "Music.app equalizer is only available when Music.app is the active playback backend.".into(),
+            ))
+        }
+    }
+
+    fn set_external_eq_band(&self, band: usize, db: f32) -> lyra_core::Result<()> {
+        if self.use_musicapp() {
+            self.state.musicapp_pb.set_external_eq_band(band, db)
+        } else {
+            Err(lyra_core::Error::Other(
+                "Music.app equalizer is only available when Music.app is the active playback backend.".into(),
+            ))
+        }
+    }
+
     fn set_transition_mode(&self, mode: lyra_core::TransitionMode) -> lyra_core::Result<()> {
         self.musickit.set_transition_mode(mode)
     }
@@ -380,9 +465,15 @@ impl Backend {
     /// Experimental macOS MusicKit backend (default) with optional opt-in
     /// `Music.app` hybrid mode for non-library catalog search & album-context playback.
     #[cfg(all(feature = "real", target_os = "macos"))]
-    pub fn real(_creds: Credentials, _offline_mode: bool, musicapp_catalog: bool) -> Self {
+    pub fn real(
+        _creds: Credentials,
+        _offline_mode: bool,
+        musicapp_catalog: bool,
+        musicapp_fallback: bool,
+    ) -> Self {
         let state = Arc::new(HybridState {
             enabled: AtomicBool::new(musicapp_catalog),
+            musicapp_fallback: AtomicBool::new(musicapp_fallback),
             musicapp_active: AtomicBool::new(false),
             musicapp_pb: lyra_musicapp::MusicAppPlayback::new(),
         });
@@ -422,11 +513,41 @@ impl Backend {
         let _ = enabled;
     }
 
+    /// Updates the optional `Music.app` playback fallback toggle at runtime on macOS.
+    pub fn set_musicapp_playback_fallback(&self, enabled: bool) {
+        #[cfg(all(feature = "real", target_os = "macos"))]
+        if let Some(h) = &self.hybrid {
+            h.musicapp_fallback.store(enabled, Ordering::Release);
+            if !enabled {
+                h.musicapp_pb.cancel_pending();
+                if h.musicapp_active.swap(false, Ordering::AcqRel) {
+                    let _ = h.musicapp_pb.stop();
+                }
+            }
+        }
+        #[cfg(not(all(feature = "real", target_os = "macos")))]
+        let _ = enabled;
+    }
+
+    /// Reports capabilities of the currently active playback backend.
+    pub fn capabilities(&self) -> lyra_core::BackendCapabilities {
+        self.playback.capabilities()
+    }
+
+    /// Cancels any pending non-blocking playback selection immediately (lock-free atomic bump).
+    pub fn cancel_pending_play(&self) {
+        #[cfg(all(feature = "real", target_os = "macos"))]
+        if let Some(h) = &self.hybrid {
+            h.musicapp_pb.cancel_pending();
+        }
+    }
+
     /// True when `Music.app` is currently handling playback (so app-specific volume is active).
     pub fn musicapp_playback_active(&self) -> bool {
         #[cfg(all(feature = "real", target_os = "macos"))]
         if let Some(h) = &self.hybrid {
             return h.enabled.load(Ordering::Acquire)
+                && h.musicapp_fallback.load(Ordering::Acquire)
                 && h.musicapp_active.load(Ordering::Acquire);
         }
         false
@@ -445,12 +566,22 @@ impl Backend {
 
     /// Picks the backend for this launch on macOS (MusicKit default, optional Music.app hybrid).
     #[cfg(target_os = "macos")]
-    pub fn for_launch(mock_flag: bool, offline_mode: bool, musicapp_catalog: bool) -> Self {
+    pub fn for_launch(
+        mock_flag: bool,
+        offline_mode: bool,
+        musicapp_catalog: bool,
+        musicapp_fallback: bool,
+    ) -> Self {
         #[cfg(feature = "real")]
         if !mock_flag {
-            return Self::real(Credentials::default(), offline_mode, musicapp_catalog);
+            return Self::real(
+                Credentials::default(),
+                offline_mode,
+                musicapp_catalog,
+                musicapp_fallback,
+            );
         }
-        let _ = (mock_flag, offline_mode, musicapp_catalog);
+        let _ = (mock_flag, offline_mode, musicapp_catalog, musicapp_fallback);
         Self::mock()
     }
 
@@ -533,5 +664,62 @@ impl crate::account::AccountServices for Backend {
     }
     fn account_storefront(&self) -> lyra_core::Result<String> {
         Backend::account_storefront(self)
+    }
+}
+
+#[cfg(all(test, feature = "real", target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hybrid_capabilities_switch_with_active_backend() {
+        let state = Arc::new(HybridState {
+            enabled: AtomicBool::new(false),
+            musicapp_fallback: AtomicBool::new(false),
+            musicapp_active: AtomicBool::new(false),
+            musicapp_pb: lyra_musicapp::MusicAppPlayback::new(),
+        });
+        let pb = HybridPlayback {
+            musickit: lyra_musickit::MusicKitPlayback::new(),
+            state: Arc::clone(&state),
+        };
+
+        // Default: MusicKit capabilities.
+        let mk = pb.capabilities();
+        assert!(!mk.per_app_volume);
+        assert!(!mk.equalizer);
+        assert!(!mk.external_eq);
+        assert!(mk.audio_variant_metadata);
+        assert!(mk.custom_queue);
+        assert!(mk.seeking);
+        assert!(pb.external_eq_state().is_err());
+
+        // Catalog search enabled, native MusicKit playback default -> still MusicKit capabilities.
+        state.enabled.store(true, Ordering::Release);
+        assert_eq!(pb.capabilities(), mk);
+        assert!(pb.external_eq_state().is_err());
+
+        // Even if musicapp_active flag were set, fallback=false keeps MusicKit authoritative.
+        state.musicapp_active.store(true, Ordering::Release);
+        assert_eq!(pb.capabilities(), mk);
+
+        // Enable Music.app fallback -> Music.app capabilities (EQ + per-app volume).
+        state.musicapp_fallback.store(true, Ordering::Release);
+        let ma = pb.capabilities();
+        assert!(ma.per_app_volume);
+        assert!(!ma.custom_queue);
+        assert!(!ma.equalizer);
+        assert!(ma.external_eq);
+        assert!(!ma.audio_variant_metadata);
+        assert!(ma.seeking);
+
+        // Disable fallback -> falls back to MusicKit capabilities immediately.
+        state.musicapp_fallback.store(false, Ordering::Release);
+        assert_eq!(pb.capabilities(), mk);
+        assert!(pb.external_eq_state().is_err());
+
+        // Disable catalog toggle -> stays on MusicKit.
+        state.enabled.store(false, Ordering::Release);
+        assert_eq!(pb.capabilities(), mk);
     }
 }

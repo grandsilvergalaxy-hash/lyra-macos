@@ -418,9 +418,14 @@ fn overlays(
 ) -> El {
     let show_pl_menu = (s.sidebar_open || s.sidebar_overlay) && !s.fullscreen && !s.mini.active;
     let show_quality_popover = s.quality_popover_open
-        && s.quality.is_some()
+        && (s.quality.is_some() || (s.be.capabilities().audio_variant_metadata && s.now.is_some()))
         && !s.mini.active
         && (s.fullscreen || bar_has_quality);
+    let show_external_eq_menu = s.external_eq_menu_open
+        && s.be.capabilities().external_eq
+        && matches!(s.page, Page::Settings)
+        && !s.mini.active
+        && !s.fullscreen;
     root.child_opt(search_overlay(s, w, sidebar_docked, t))
         .child_opt(library::sort_popover(s, t).map(El::raise))
         .child_opt(pages::playlist_sort_popover(s, t).map(El::raise))
@@ -437,6 +442,9 @@ fn overlays(
         )
         .child_opt(lyrics_options::popover(s, t).map(El::raise))
         .child_opt(show_quality_popover.then(|| sound::quality_popover(s, t).raise()))
+        .child_opt(
+            show_external_eq_menu.then(|| sound::external_eq_preset_popover(s, t).raise()),
+        )
         .child_opt(
             s.eq_open
                 .then(|| sound::equalizer_sheet(s, w, h, t).raise()),

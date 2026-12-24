@@ -92,6 +92,10 @@ pub(super) fn play_pause_btn(
 }
 
 pub(super) fn scrub_drag(s: &mut Lyra, d: &mut rune::Drag, tx: &mut rune::Tx, dur: f64) {
+    if dur <= 0.0 || !dur.is_finite() {
+        s.progress.scrub = None;
+        return;
+    }
     let f = (d.x / d.w.max(1.0)).clamp(0.0, 1.0);
     match d.phase {
         Phase::Down => s.progress.preview(f),
@@ -139,11 +143,15 @@ pub(super) fn scrubber_track(
         .live_range_value(s.progress.bar())
         .focusable(true)
         .on_step(|s: &mut Lyra, delta: i32, _tx: &mut rune::Tx| {
-            s.seek_by(f64::from(delta) * 5_000.0);
+            if s.progress.duration_ms() > 0.0 {
+                s.seek_by(f64::from(delta) * 5_000.0);
+            }
         })
         .on_step_limit(|s: &mut Lyra, max: bool, _tx: &mut rune::Tx| {
-            let target = if max { s.progress.duration_ms() } else { 0.0 };
-            s.seek_ms(target);
+            let dur = s.progress.duration_ms();
+            if dur > 0.0 {
+                s.seek_ms(if max { dur } else { 0.0 });
+            }
         })
         .on_drag(move |s: &mut Lyra, d: &mut rune::Drag, tx: &mut rune::Tx| {
             scrub_drag(s, d, tx, dur);
@@ -338,27 +346,24 @@ fn bar_floating(s: &Lyra, lead: f32, width: f32, t: Theme) -> El {
             .center_y()
             .items_center()
             .gap(if compact { 2.0 } else { 10.0 })
-            .child_opt(
-                show_quality
-                    .then_some(s.quality.as_ref())
-                    .flatten()
-                    .map(|q| bar_quality_badge(q, s.quality_popover_open, compact, t)),
-            )
+            .child_opt(show_quality.then(|| bar_quality_slot(s, compact, t)).flatten())
             .child(volume);
-        let mut output_btn = super::sound::output_button(s, t).radius(14.0);
-        if s.output_picker_open {
-            output_btn = output_btn
-                .fill(t.accent.alpha(if t.dark { 0.18 } else { 0.11 }))
-                .border(t.hair, t.accent.alpha(if t.dark { 0.32 } else { 0.22 }));
+        right = right.child(audio);
+        if s.be.capabilities().output_device_selection {
+            let mut output_btn = super::sound::output_button(s, t).radius(14.0);
+            if s.output_picker_open {
+                output_btn = output_btn
+                    .fill(t.accent.alpha(if t.dark { 0.18 } else { 0.11 }))
+                    .border(t.hair, t.accent.alpha(if t.dark { 0.32 } else { 0.22 }));
+            }
+            right = right
+                .child(
+                    el().px(if compact { 3.0 } else { 6.0 })
+                        .center()
+                        .child(kit::v_sep(16.0, t.sep, t)),
+                )
+                .child(output_btn);
         }
-        right = right
-            .child(audio)
-            .child(
-                el().px(if compact { 3.0 } else { 6.0 })
-                    .center()
-                    .child(kit::v_sep(16.0, t.sep, t)),
-            )
-            .child(output_btn);
     }
     if show_panels {
         right = right
@@ -470,14 +475,16 @@ fn bar_macos(s: &Lyra, lead: f32, width: f32, t: Theme) -> El {
             );
     }
     if show_panels {
-        let mut output_btn = super::sound::output_button(s, t).radius(14.0);
-        if s.output_picker_open {
-            output_btn = output_btn
-                .fill(t.accent.alpha(if t.dark { 0.18 } else { 0.11 }))
-                .border(t.hair, t.accent.alpha(if t.dark { 0.32 } else { 0.22 }));
+        if s.be.capabilities().output_device_selection {
+            let mut output_btn = super::sound::output_button(s, t).radius(14.0);
+            if s.output_picker_open {
+                output_btn = output_btn
+                    .fill(t.accent.alpha(if t.dark { 0.18 } else { 0.11 }))
+                    .border(t.hair, t.accent.alpha(if t.dark { 0.32 } else { 0.22 }));
+            }
+            right = right.child(output_btn);
         }
         right = right
-            .child(output_btn)
             .child(bar_panel_btn(
                 "lyrics-toggle",
                 &icons::LYRICS,
@@ -690,10 +697,7 @@ fn tahoe_now_playing(
         );
 
     let can_fav = show_favorite && s.can_favorite(tr);
-    let quality_opt = show_quality
-        .then_some(s.quality.as_ref())
-        .flatten()
-        .map(|q| bar_quality_badge(q, s.quality_popover_open, true, t));
+    let quality_opt = show_quality.then(|| bar_quality_slot(s, true, t)).flatten();
     let has_inline_actions = quality_opt.is_some() || can_fav || show_more;
 
     let inline_actions = has_inline_actions.then(|| {
@@ -788,6 +792,26 @@ fn tahoe_now_playing(
     shell.child(art).child(body)
 }
 
+fn bar_quality_slot(s: &Lyra, compact: bool, t: Theme) -> Option<El> {
+    if s.be.capabilities().audio_variant_metadata {
+        let tr = s.now.as_ref()?;
+        let (glyph, label) = kit::primary_available_variant(tr)?;
+        return Some(bar_format_badge(
+            label,
+            Some(glyph),
+            format!("Available formats: {label} (active stream not reported)"),
+            s.quality_popover_open,
+            compact,
+            t,
+        ));
+    }
+    let q = s.quality.as_ref()?;
+    if q.codec == "music.app" {
+        return None;
+    }
+    Some(bar_quality_badge(q, s.quality_popover_open, compact, t))
+}
+
 fn bar_quality_badge(q: &StreamQuality, active: bool, compact: bool, t: Theme) -> El {
     let title = kit::format_stream_quality(q);
     let glyph = if q.is_lossless() {
@@ -797,6 +821,24 @@ fn bar_quality_badge(q: &StreamQuality, active: bool, compact: bool, t: Theme) -
     } else {
         None
     };
+    bar_format_badge(
+        title,
+        glyph,
+        format!("Audio quality: {}", kit::format_stream_quality(q)),
+        active,
+        compact,
+        t,
+    )
+}
+
+fn bar_format_badge(
+    title: impl rune::IntoTextStr,
+    glyph: Option<&'static Icon>,
+    a11y_label: String,
+    active: bool,
+    compact: bool,
+    t: Theme,
+) -> El {
     let (badge_fill, badge_border, ink) = if active {
         (
             t.accent.alpha(if t.dark { 0.18 } else { 0.11 }),
@@ -829,7 +871,7 @@ fn bar_quality_badge(q: &StreamQuality, active: bool, compact: bool, t: Theme) -
         .fill(badge_fill)
         .border(t.hair, badge_border)
         .role("button")
-        .label(format!("Audio quality: {title}"))
+        .label(a11y_label)
         .checked(active)
         .focusable(true)
         .cursor(Cursor::Pointer)
@@ -1312,11 +1354,9 @@ pub(super) fn volume_slider(
     fill_color: Color,
     dark: bool,
 ) -> El {
-    // macOS MusicKit's ApplicationMusicPlayer has no supported per-player volume API;
-    // do not render an interactive slider that appears to work but does nothing.
-    // When experimental Music.app playback is active, allow the slider because
-    // `Music.app`'s `sound volume` is genuinely app-specific.
-    if cfg!(target_os = "macos") && !s.be.mock && !s.be.musicapp_playback_active() {
+    // Do not render an interactive volume slider when the active playback backend
+    // does not support per-application volume control (e.g. MusicKit on macOS).
+    if !s.be.capabilities().per_app_volume {
         return row()
             .key("volume")
             .gap(6.0)
@@ -1327,7 +1367,7 @@ pub(super) fn volume_slider(
                     .h(20.0)
                     .center_y()
                     .role("note")
-                    .label("System volume (ApplicationMusicPlayer has no per-player volume API on macOS; use macOS volume controls)")
+                    .label("System volume (the active playback backend has no per-app volume API; use OS volume controls)")
                     .child(kit::label("System vol", theme::SMALL, icon_color.alpha(0.55))),
             );
     }
@@ -2084,6 +2124,16 @@ fn fs_quality(s: &Lyra, q: &StreamQuality) -> El {
     } else {
         None
     };
+    let a11y = format!("Audio quality: {title}");
+    fs_format_pill(s, title, glyph, a11y)
+}
+
+fn fs_format_pill(
+    s: &Lyra,
+    title: impl rune::IntoTextStr,
+    glyph: Option<&'static Icon>,
+    a11y_label: String,
+) -> El {
     let open = s.quality_popover_open;
     let ink = Color::WHITE.alpha(if open { 1.0 } else { 0.60 });
     row()
@@ -2100,7 +2150,7 @@ fn fs_quality(s: &Lyra, q: &StreamQuality) -> El {
             Color::TRANSPARENT
         })
         .role("button")
-        .label(format!("Audio quality: {title}"))
+        .label(a11y_label)
         .checked(open)
         .focusable(true)
         .cursor(Cursor::Pointer)
@@ -2135,7 +2185,17 @@ fn fs_times(s: &Lyra, w: f32) -> El {
             ink,
         ));
     // Pinned times keep the badge at the exact centre, however wide each time is.
-    let badge = s.quality.as_ref().map(|q| fs_quality(s, q));
+    let badge = if s.be.capabilities().audio_variant_metadata {
+        s.now
+            .as_ref()
+            .and_then(kit::primary_available_variant)
+            .map(|(glyph, label)| fs_format_pill(s, label, Some(glyph), format!("Available formats: {label} (active stream not reported)")))
+    } else {
+        s.quality
+            .as_ref()
+            .filter(|q| q.codec != "music.app")
+            .map(|q| fs_quality(s, q))
+    };
     el().key("fs-times")
         .w(w)
         .h(FS_QUALITY_H)

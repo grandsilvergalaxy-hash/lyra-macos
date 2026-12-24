@@ -87,10 +87,18 @@ pub fn info_sheet(s: &Lyra, sheet: &TrackInfoSheet, win_w: f32, win_h: f32, t: T
         .child(artist_el)
         .child_opt(album_el)
         .child_opt(
-            (tr.traits.lossless || tr.traits.hi_res_lossless || tr.traits.atmos).then(|| {
-                el().pt(3.0)
-                    .child(kit::trait_badges("info-traits", tr.traits, t))
-            }),
+            (tr.traits.lossless
+                || tr.traits.hi_res_lossless
+                || tr.traits.atmos
+                || !tr.audio_variants.is_empty())
+                .then(|| {
+                    let badges = if !tr.audio_variants.is_empty() {
+                        kit::available_variant_badges("info-traits", &tr.audio_variants, t)
+                    } else {
+                        kit::trait_badges("info-traits", tr.traits, t)
+                    };
+                    el().pt(3.0).child(badges)
+                }),
         );
 
     let header = row()
@@ -190,7 +198,12 @@ pub fn info_sheet(s: &Lyra, sheet: &TrackInfoSheet, win_w: f32, win_h: f32, t: T
         })
         .scroll_edge_fade(12.0)
         .child(details)
-        .child(stream_section(tr, active_stream, t))
+        .child(stream_section(
+            tr,
+            active_stream,
+            s.be.capabilities().audio_variant_metadata,
+            t,
+        ))
         .child_opt(
             sheet
                 .album_copyright
@@ -226,7 +239,12 @@ pub fn info_sheet(s: &Lyra, sheet: &TrackInfoSheet, win_w: f32, win_h: f32, t: T
     )
 }
 
-fn stream_section(tr: &Track, active: Option<&StreamQuality>, t: Theme) -> El {
+fn stream_section(
+    tr: &Track,
+    active: Option<&StreamQuality>,
+    metadata_only: bool,
+    t: Theme,
+) -> El {
     let box_ = col()
         .key("info-stream-card")
         .w_full()
@@ -236,6 +254,48 @@ fn stream_section(tr: &Track, active: Option<&StreamQuality>, t: Theme) -> El {
         .radius(10.0)
         .fill(t.surface_alt)
         .border(t.hair, t.sep_subtle);
+
+    let is_external_backend = active
+        .is_some_and(|q| q.codec == "musickit" || q.codec == "music.app");
+    if metadata_only || is_external_backend {
+        let mut content = box_.child(
+            row()
+                .w_full()
+                .center_y()
+                .child(
+                    text("Available Formats")
+                        .font(theme::SMALL_STRONG)
+                        .color(t.text2)
+                        .grow(1.0),
+                )
+                .child(
+                    text("Active stream not reported")
+                        .font(theme::TINY)
+                        .color(t.text3),
+                ),
+        );
+        if !tr.audio_variants.is_empty() {
+            content = content.child(kit::available_variant_badges(
+                "info-available-variants",
+                &tr.audio_variants,
+                t,
+            ));
+        } else if tr.traits.lossless || tr.traits.hi_res_lossless || tr.traits.atmos {
+            content = content.child(kit::trait_badges("info-available-traits", tr.traits, t));
+        } else {
+            content = content.child(
+                text("No format metadata reported for this track.")
+                    .font(theme::SMALL)
+                    .color(t.text3),
+            );
+        }
+        return content.child(
+            text("Shows formats available from metadata — does not indicate the active stream quality, bit depth, or sample rate.")
+                .font(theme::TINY)
+                .color(t.text3)
+                .wrap(),
+        );
+    }
 
     if let Some(q) = active {
         let cell = |title: &str, value: String| {

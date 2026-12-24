@@ -654,6 +654,13 @@ impl Lyra {
                 if !self.sync || self.be.mock {
                     self.refresh_output_devices();
                 }
+                if self.be.capabilities().external_eq {
+                    self.refresh_external_eq();
+                } else {
+                    self.external_eq = Load::Idle;
+                    self.external_eq_error = None;
+                    self.external_eq_menu_open = false;
+                }
             }
         }
     }

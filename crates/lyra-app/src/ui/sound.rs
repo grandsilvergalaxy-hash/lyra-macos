@@ -260,7 +260,89 @@ fn quality_spec_row(key: &str, name: &str, value: impl rune::IntoTextStr, t: The
 }
 
 /// Apple Music-style stream quality popover anchored to the ALAC/Atmos/AAC badge.
+/// When the active backend only exposes metadata variants (MusicKit `Song.audioVariants`),
+/// displays available formats honestly without inferring active playback quality.
 pub fn quality_popover(s: &Lyra, t: Theme) -> El {
+    if s.be.capabilities().audio_variant_metadata {
+        let Some(tr) = s.now.as_ref() else {
+            return el().key("quality-popover-empty");
+        };
+        let badges = if !tr.audio_variants.is_empty() {
+            kit::available_variant_badges("qp-available-variants", &tr.audio_variants, t)
+        } else if tr.traits.lossless || tr.traits.hi_res_lossless || tr.traits.atmos {
+            kit::trait_badges("qp-available-traits", tr.traits, t)
+        } else {
+            kit::label(
+                "No format metadata reported for this track.",
+                theme::SMALL,
+                t.text3,
+            )
+        };
+        let body = col()
+            .key("quality-popover-body")
+            .w(284.0)
+            .px(6.0)
+            .py(8.0)
+            .gap(6.0)
+            .child(
+                col()
+                    .key("quality-popover-head")
+                    .w_full()
+                    .px(8.0)
+                    .py(4.0)
+                    .gap(6.0)
+                    .child(kit::label("Available Formats", theme::BODY_STRONG, t.text))
+                    .child(badges)
+                    .child(kit::label_wrap(
+                        "From MusicKit track metadata. Active playback format, bit depth, and sample rate are not reported by MusicKit.",
+                        theme::TINY,
+                        t.text3,
+                    )),
+            )
+            .child(kit::padded_divider(8.0, 4.0, t.sep_subtle, t))
+            .child(
+                row()
+                    .key("quality-open-settings")
+                    .w_full()
+                    .h(32.0)
+                    .px(10.0)
+                    .gap(10.0)
+                    .center_y()
+                    .radius(7.0)
+                    .role("menuitem")
+                    .label("Audio Quality Settings")
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .hover(t.glass.hover)
+                    .press(t.press)
+                    .on_press(|s: &mut Lyra| s.open_audio_quality_settings())
+                    .child(
+                        el().size(20.0, 16.0)
+                            .center()
+                            .child(ic(&icons::SETTINGS, 14.0, t.text2)),
+                    )
+                    .child(kit::label("Audio Quality…", theme::BODY, t.text).grow(1.0)),
+            );
+        let (anchor, side, align, gap) = if s.fullscreen {
+            ("fs-quality".to_string(), Side::Top, Align::Center, 8.0)
+        } else {
+            ("bar-quality".to_string(), Side::Top, Align::Center, 10.0)
+        };
+        return kit::anchored_popover(
+            body,
+            "quality-popover",
+            Some("Available audio formats"),
+            14.0,
+            anchor,
+            side,
+            align,
+            gap,
+            Some((0.06, 0.95)),
+            t,
+            Lyra::close_quality_popover,
+        );
+    }
+
     let Some(q) = s.quality.as_ref() else {
         return el().key("quality-popover-empty");
     };
@@ -935,36 +1017,116 @@ fn sing_along_section(s: &Lyra, t: Theme) -> El {
 }
 
 pub fn playback_card(s: &Lyra, t: Theme) -> El {
+    let caps = s.be.capabilities();
     let mut out_col =
         col()
             .w_full()
             .gap(6.0)
             .child(kit::label("Audio output", theme::BODY, t.text));
-    if let Load::Failed(msg) = &s.output_devices {
-        out_col = out_col.child(kit::label_wrap(msg.as_str(), theme::SMALL, t.red));
-    }
-    if let Some(devices) = s.output_devices.ready()
-        && !devices.is_empty()
-    {
-        let mut list = col()
-            .key("settings-output-list")
-            .w_full()
-            .padding(6.0)
-            .gap(2.0)
-            .radius(10.0)
-            .fill(t.surface_alt)
-            .border(1.0, t.sep_subtle)
-            .role("radiogroup")
-            .label("Audio output device");
-        for (i, dev) in devices.iter().enumerate() {
-            list = list.child(device_row(format!("settings-out-{i}"), dev, false, t));
-        }
-        out_col = out_col.child(list);
-    }
-    let eq_sub: Cow<'_, str> = if s.equalizer.enabled {
-        Cow::Owned(format!("On · {}", s.equalizer.preset.label()))
+    if !caps.output_device_selection {
+        out_col = out_col.child(kit::label_wrap(
+            "Managed by system audio settings for the active playback backend.",
+            theme::SMALL,
+            t.text3,
+        ));
     } else {
-        Cow::Borrowed("Off · 10-band graphic equalizer")
+        if let Load::Failed(msg) = &s.output_devices {
+            out_col = out_col.child(kit::label_wrap(msg.as_str(), theme::SMALL, t.red));
+        }
+        if let Some(devices) = s.output_devices.ready()
+            && !devices.is_empty()
+        {
+            let mut list = col()
+                .key("settings-output-list")
+                .w_full()
+                .padding(6.0)
+                .gap(2.0)
+                .radius(10.0)
+                .fill(t.surface_alt)
+                .border(1.0, t.sep_subtle)
+                .role("radiogroup")
+                .label("Audio output device");
+            for (i, dev) in devices.iter().enumerate() {
+                list = list.child(device_row(format!("settings-out-{i}"), dev, false, t));
+            }
+            out_col = out_col.child(list);
+        }
+    }
+    let eq_row = if caps.equalizer {
+        let eq_sub: Cow<'_, str> = if s.equalizer.enabled {
+            Cow::Owned(format!("On · {}", s.equalizer.preset.label()))
+        } else {
+            Cow::Borrowed("Off · 10-band graphic equalizer")
+        };
+        row()
+            .w_full()
+            .center_y()
+            .gap(12.0)
+            .child(
+                flex_col()
+                    .gap(2.0)
+                    .child(kit::label("Equalizer", theme::BODY, t.text))
+                    .child(kit::label(
+                        eq_sub.as_ref(),
+                        theme::SMALL,
+                        if s.equalizer.enabled {
+                            t.accent_text
+                        } else {
+                            t.text3
+                        },
+                    )),
+            )
+            .child(
+                secondary_btn("settings-eq-open", Some(&icons::SLIDERS), "Equalizer…", t)
+                    .h(32.0)
+                    .px(13.0)
+                    .radius(8.0)
+                    .on_press(|s: &mut Lyra| s.open_equalizer()),
+            )
+            .child(
+                switch("settings-eq-switch", "Equalizer", s.equalizer.enabled, t)
+                    .on_press(toggle_eq),
+            )
+    } else if caps.external_eq {
+        external_eq_section(s, t)
+    } else {
+        col()
+            .key("settings-eq-unavailable")
+            .w_full()
+            .gap(2.0)
+            .child(kit::label("Equalizer", theme::BODY, t.text))
+            .child(kit::label_wrap(
+                "Unavailable with the active playback backend.",
+                theme::SMALL,
+                t.text3,
+            ))
+    };
+    let unavailable = |key: &'static str, title: &'static str| {
+        col()
+            .key(key)
+            .w_full()
+            .gap(2.0)
+            .child(kit::label(title, theme::BODY, t.text))
+            .child(kit::label_wrap(
+                "Unavailable with the active playback backend.",
+                theme::SMALL,
+                t.text3,
+            ))
+    };
+    let transitions_el = if caps.crossfade_automix {
+        transitions_section(s, t)
+    } else {
+        unavailable("settings-transitions-unavailable", "Crossfade & AutoMix")
+    };
+    let loudness_el = if caps.loudness_norm {
+        loudness_section(s, t)
+    } else {
+        unavailable("settings-loudness-unavailable", "Sound Check")
+    };
+    let sing_along_el = if caps.sing_along {
+        sing_along_section(s, t)
+    } else {
+        unavailable("settings-sing-along-unavailable", "Sing-Along")
     };
     let card = settings_card("playback", t)
         .child(card_head(
@@ -974,49 +1136,391 @@ pub fn playback_card(s: &Lyra, t: Theme) -> El {
         ))
         .child(out_col)
         .child(kit::divider_subtle(t))
-        .child(transitions_section(s, t))
+        .child(transitions_el)
         .child(kit::divider_subtle(t))
-        .child(loudness_section(s, t))
+        .child(loudness_el)
         .child(kit::divider_subtle(t))
-        .child(sing_along_section(s, t))
+        .child(sing_along_el)
         .child(kit::divider_subtle(t))
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(12.0)
-                .child(
-                    flex_col()
-                        .gap(2.0)
-                        .child(kit::label("Equalizer", theme::BODY, t.text))
-                        .child(kit::label(
-                            eq_sub.as_ref(),
-                            theme::SMALL,
-                            if s.equalizer.enabled {
-                                t.accent_text
-                            } else {
-                                t.text3
-                            },
-                        )),
-                )
-                .child(
-                    secondary_btn("settings-eq-open", Some(&icons::SLIDERS), "Equalizer…", t)
-                        .h(32.0)
-                        .px(13.0)
-                        .radius(8.0)
-                        .on_press(|s: &mut Lyra| s.open_equalizer()),
-                )
-                .child(
-                    switch("settings-eq-switch", "Equalizer", s.equalizer.enabled, t)
-                        .on_press(toggle_eq),
-                ),
-        );
+        .child(eq_row);
     if s.be.mock {
         card
     } else {
         card.child(kit::divider_subtle(t))
             .child(super::downloads::cache_settings(s, t))
     }
+}
+
+fn external_eq_section(s: &Lyra, t: Theme) -> El {
+    let header_note = "Controls Music.app's native equalizer. Audio processing runs in Music.app, not Lyra.";
+    let mut section = col().key("settings-musicapp-eq").w_full().gap(10.0);
+    let refresh_btn = secondary_btn("musicapp-eq-refresh", None, "Refresh", t)
+        .h(28.0)
+        .px(11.0)
+        .radius(7.0)
+        .on_press(|s: &mut Lyra| s.refresh_external_eq());
+
+    match &s.external_eq {
+        Load::Ready(eq) => {
+            let sub: Cow<'_, str> = if eq.enabled {
+                Cow::Owned(format!("On · {} (Music.app native EQ)", eq.current_preset))
+            } else {
+                Cow::Borrowed("Off · Music.app native EQ")
+            };
+            section = section.child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(12.0)
+                    .child(
+                        flex_col()
+                            .gap(2.0)
+                            .child(kit::label("Music.app Equalizer", theme::BODY, t.text))
+                            .child(kit::label_wrap(
+                                sub.as_ref(),
+                                theme::SMALL,
+                                if eq.enabled { t.accent_text } else { t.text3 },
+                            ))
+                            .child(kit::label_wrap(header_note, theme::TINY, t.text3)),
+                    )
+                    .child(refresh_btn)
+                    .child(
+                        switch(
+                            "musicapp-eq-switch",
+                            "Enable Music.app Equalizer",
+                            eq.enabled,
+                            t,
+                        )
+                        .on_press(|s: &mut Lyra| {
+                            let cur = s.external_eq.ready().is_some_and(|e| e.enabled);
+                            s.set_external_eq_enabled(!cur);
+                        }),
+                    ),
+            );
+
+            let preset_btn = row()
+                .key("musicapp-eq-preset-btn")
+                .h(30.0)
+                .w(210.0)
+                .px(11.0)
+                .gap(8.0)
+                .center_y()
+                .radius(8.0)
+                .fill(if t.dark { t.surface_alt } else { t.bg })
+                .border(1.0, t.sep)
+                .role("button")
+                .label("Music.app Equalizer preset")
+                .focusable(true)
+                .hover(t.hover)
+                .press(t.press)
+                .on_press(|s: &mut Lyra| s.external_eq_menu_open = !s.external_eq_menu_open)
+                .child(
+                    kit::label(eq.current_preset.as_str(), theme::SMALL_STRONG, t.text)
+                        .grow(1.0)
+                        .truncate(),
+                )
+                .child(ic(&icons::CHEVRON_DOWN, 12.0, t.text2));
+
+            let preset_row = row()
+                .key("musicapp-eq-preset-row")
+                .w_full()
+                .flex_wrap()
+                .center_y()
+                .gap(10.0)
+                .child(kit::label("Preset", theme::SMALL_STRONG, t.text2))
+                .child(preset_btn)
+                .child(el().grow(1.0))
+                .child(kit::label(
+                    if eq.editable_bands {
+                        "Custom bands editable (Manual)"
+                    } else {
+                        "Read-only preset · select Manual to edit bands"
+                    },
+                    theme::TINY,
+                    t.text3,
+                ));
+
+            let track_h = 92.0;
+            let mut faders = row()
+                .key("musicapp-eq-bands")
+                .w_full()
+                .gap(2.0)
+                .items_start()
+                .child(external_eq_fader(
+                    "musicapp-eq-preamp",
+                    "Pre",
+                    None,
+                    eq.preamp,
+                    eq.enabled,
+                    eq.editable_bands,
+                    track_h,
+                    t,
+                ))
+                .child(
+                    el().w(10.0)
+                        .h(track_h)
+                        .center()
+                        .child(kit::v_sep(track_h - 10.0, t.sep, t)),
+                );
+            for (i, lbl) in EQ_BAND_LABELS.iter().enumerate() {
+                faders = faders.child(external_eq_fader(
+                    &format!("musicapp-eq-band-{i}"),
+                    lbl,
+                    Some(i),
+                    eq.bands[i],
+                    eq.enabled,
+                    eq.editable_bands,
+                    track_h,
+                    t,
+                ));
+            }
+
+            let mid_y = track_h / 2.0;
+            let deck = col()
+                .key("musicapp-eq-deck")
+                .w_full()
+                .px(14.0)
+                .py(12.0)
+                .gap(10.0)
+                .radius(10.0)
+                .fill(t.surface_alt)
+                .border(1.0, t.sep_subtle)
+                .child(preset_row)
+                .child(
+                    el().w_full()
+                        .opacity(if eq.enabled { 1.0 } else { 0.65 })
+                        .child(
+                            el().pin(Some(2.0), Some(mid_y - 0.5), Some(2.0), None)
+                                .h(1.0)
+                                .fill(t.sep_subtle)
+                                .a11y_hidden(),
+                        )
+                        .child(faders),
+                );
+            section = section.child(deck);
+        }
+        Load::Failed(msg) => {
+            section = section
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(12.0)
+                        .child(
+                            flex_col()
+                                .gap(2.0)
+                                .child(kit::label("Music.app Equalizer", theme::BODY, t.text))
+                                .child(kit::label_wrap(header_note, theme::TINY, t.text3))
+                                .child(kit::label_wrap(msg.as_str(), theme::SMALL, t.red)),
+                        )
+                        .child(refresh_btn),
+                );
+        }
+        Load::Idle | Load::Loading => {
+            section = section.child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(12.0)
+                    .child(
+                        flex_col()
+                            .gap(2.0)
+                            .child(kit::label("Music.app Equalizer", theme::BODY, t.text))
+                            .child(kit::label_wrap(
+                                "Reading Music.app equalizer state…",
+                                theme::SMALL,
+                                t.text3,
+                            )),
+                    )
+                    .child(refresh_btn),
+            );
+        }
+    }
+
+    if let Some(err) = s.external_eq_error.as_deref()
+        && !matches!(s.external_eq, Load::Failed(_))
+    {
+        section = section.child(kit::label_wrap(err, theme::SMALL, t.red));
+    }
+
+    section
+}
+
+#[allow(clippy::too_many_arguments)]
+fn external_eq_fader(
+    key: &str,
+    lbl: &str,
+    band_index: Option<usize>,
+    db: f32,
+    enabled: bool,
+    editable: bool,
+    track_h: f32,
+    t: Theme,
+) -> El {
+    let clamped = db.clamp(-12.0, 12.0);
+    let thumb = 12.0;
+    let thumb_y = (((12.0 - clamped) / 24.0) * (track_h - thumb)).clamp(0.0, track_h - thumb);
+    let mid_y = track_h / 2.0;
+    let knob_c = thumb_y + thumb / 2.0;
+    let col_w = 30.0;
+    let track_x = (col_w - 4.0) / 2.0;
+    let a11y_label = match band_index {
+        None => Cow::Borrowed("Music.app EQ Preamp"),
+        Some(_) => Cow::Owned(format!("Music.app EQ {lbl} Hz")),
+    };
+
+    let mut slider = el()
+        .key(key)
+        .size(col_w, track_h)
+        .role(if editable { "slider" } else { "note" })
+        .label(a11y_label.as_ref())
+        .range_value(f64::from(clamped), -12.0, 12.0)
+        .child(
+            el().absolute(track_x, 0.0)
+                .size(4.0, track_h)
+                .radius(2.0)
+                .fill(t.track)
+                .a11y_hidden(),
+        )
+        .child(
+            el().absolute(track_x, knob_c.min(mid_y))
+                .size(4.0, (knob_c - mid_y).abs())
+                .radius(2.0)
+                .fill(if enabled { t.accent } else { t.text3 })
+                .a11y_hidden(),
+        )
+        .child(
+            el().absolute((col_w - thumb) / 2.0, thumb_y)
+                .size(thumb, thumb)
+                .radius(thumb / 2.0)
+                .fill(if t.dark {
+                    Color::srgb(0xF5F5F7)
+                } else {
+                    Color::WHITE
+                })
+                .border(1.0, Color::BLACK.alpha(if t.dark { 0.34 } else { 0.20 }))
+                .a11y_hidden(),
+        );
+    if editable {
+        slider = slider
+            .focusable(true)
+            .on_step(move |s: &mut Lyra, delta: i32, _tx: &mut Tx| {
+                let cur = s
+                    .external_eq
+                    .ready()
+                    .map(|eq| band_index.map_or(eq.preamp, |i| eq.bands[i]))
+                    .unwrap_or(0.0);
+                let next = cur + delta as f32 * 0.5;
+                match band_index {
+                    None => s.commit_external_eq_preamp(next),
+                    Some(i) => s.commit_external_eq_band(i, next),
+                }
+            })
+            .on_step_limit(move |s: &mut Lyra, max: bool, _tx: &mut Tx| {
+                let next = if max { 12.0 } else { -12.0 };
+                match band_index {
+                    None => s.commit_external_eq_preamp(next),
+                    Some(i) => s.commit_external_eq_band(i, next),
+                }
+            })
+            .on_drag(move |s: &mut Lyra, d: &mut Drag, _tx: &mut Tx| {
+                let val = 12.0 - (d.y / d.h.max(1.0)).clamp(0.0, 1.0) * 24.0;
+                match (band_index, d.phase == Phase::Up) {
+                    (None, true) => s.commit_external_eq_preamp(val),
+                    (None, false) => s.set_external_eq_preamp_preview(val),
+                    (Some(i), true) => s.commit_external_eq_band(i, val),
+                    (Some(i), false) => s.set_external_eq_band_preview(i, val),
+                }
+            });
+    }
+
+    let non_zero = clamped.abs() >= 0.05;
+    let db_str: Cow<'static, str> = if !non_zero {
+        Cow::Borrowed("0")
+    } else if clamped > 0.0 {
+        Cow::Owned(format!("+{clamped:.1}"))
+    } else {
+        Cow::Owned(format!("{clamped:.1}"))
+    };
+
+    col()
+        .grow(1.0)
+        .items_center()
+        .gap(4.0)
+        .child(slider)
+        .child(kit::label(lbl, theme::NUM_TINY, t.text2))
+        .child(kit::label(
+            db_str.as_ref(),
+            theme::NUM_TINY,
+            if enabled && non_zero {
+                t.text2
+            } else {
+                t.text3
+            },
+        ))
+}
+
+pub fn external_eq_preset_popover(s: &Lyra, t: Theme) -> El {
+    let Some(eq) = s.external_eq.ready() else {
+        return el().key("musicapp-eq-preset-menu-empty");
+    };
+    let mut list = col()
+        .key("musicapp-eq-preset-list")
+        .w(218.0)
+        .max_h(320.0)
+        .padding(5.0)
+        .gap(1.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .scroll_edge_fade(10.0);
+    for (idx, preset) in eq.presets.iter().enumerate() {
+        let on = eq.current_preset == *preset;
+        let name = preset.clone();
+        let r = row()
+            .key(format!("musicapp-eq-p-{idx}"))
+            .w_full()
+            .h(26.0)
+            .px(8.0)
+            .gap(6.0)
+            .center_y()
+            .radius(6.0)
+            .role("menuitemradio")
+            .label(preset.as_str())
+            .checked(on)
+            .focusable(true)
+            .hover(t.glass.hover)
+            .press(t.press)
+            .on_press(move |s: &mut Lyra| s.select_external_eq_preset(name.clone()))
+            .child(el().size(13.0, 13.0).center().child(if on {
+                ic(&icons::CHECK, 12.0, t.accent_text)
+            } else {
+                el().size(12.0, 12.0)
+            }))
+            .child(kit::label(
+                preset.as_str(),
+                if on {
+                    theme::SMALL_STRONG
+                } else {
+                    theme::SMALL
+                },
+                if on { t.text } else { t.text2 },
+            ));
+        list = list.child(if on { r.fill(t.glass.sel) } else { r });
+    }
+    kit::anchored_popover(
+        list,
+        "musicapp-eq-preset-menu",
+        Some("Music.app Equalizer presets"),
+        10.0,
+        "musicapp-eq-preset-btn".to_string(),
+        Side::Bottom,
+        Align::Start,
+        4.0,
+        Some((0.08, 0.97)),
+        t,
+        |s| s.external_eq_menu_open = false,
+    )
 }
 
 pub fn equalizer_sheet(s: &Lyra, win_w: f32, win_h: f32, t: Theme) -> El {
@@ -1537,5 +2041,320 @@ mod tests {
         assert!(rt.find("settings-sing-along-bypassed").is_some());
         assert!(rt.find("offline-beta").is_some());
         assert!(rt.find("lastfm-beta").is_some());
+    }
+
+    #[test]
+    fn unsupported_capabilities_hide_dsp_and_output_controls() {
+        use lyra_core::{
+            Credentials, DrmAccount, DrmAuthStep, Error, LosslessStatus, Playback, PlaybackPref,
+            PlayerStatus, StreamQuality, Track,
+        };
+
+        struct MinimalPlayback;
+        impl Playback for MinimalPlayback {
+            // Relies on conservative default BackendCapabilities (all false).
+            fn play(&self, _: &Track, _: PlaybackPref, _: u64) -> lyra_core::Result<StreamQuality> {
+                Ok(StreamQuality::default())
+            }
+            fn pause(&self) -> lyra_core::Result<()> {
+                Ok(())
+            }
+            fn resume(&self) -> lyra_core::Result<()> {
+                Ok(())
+            }
+            fn stop(&self) -> lyra_core::Result<()> {
+                Ok(())
+            }
+            fn seek(&self, _: u64) -> lyra_core::Result<()> {
+                Ok(())
+            }
+            fn set_volume(&self, _: u8) -> lyra_core::Result<()> {
+                Ok(())
+            }
+            fn status(&self) -> lyra_core::Result<PlayerStatus> {
+                Ok(PlayerStatus::default())
+            }
+            fn prefetch(&self, _: &[Track], _: PlaybackPref) -> lyra_core::Result<()> {
+                Ok(())
+            }
+            fn lossless_status(&self) -> lyra_core::Result<LosslessStatus> {
+                Ok(LosslessStatus::default())
+            }
+            fn drm_sign_in(&self, _: &str, _: &str) -> lyra_core::Result<DrmAuthStep> {
+                Err(Error::Other("unused".into()))
+            }
+            fn drm_submit_code(&self, _: &str) -> lyra_core::Result<DrmAuthStep> {
+                Err(Error::Other("unused".into()))
+            }
+            fn drm_sign_out(&self) -> lyra_core::Result<()> {
+                Ok(())
+            }
+            fn drm_account(&self) -> lyra_core::Result<DrmAccount> {
+                Err(Error::Other("unused".into()))
+            }
+            fn set_credentials(&self, _: &Credentials) -> lyra_core::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut app = Lyra::new(
+            Backend::with_playback(Arc::new(MinimalPlayback)),
+            Saved::default(),
+        );
+        app.sync = true;
+        app.page = Page::Settings;
+        let mut rt = Runtime::new(app, crate::ui::view, (1060.0, 2400.0), Env::default());
+        rt.frame(0.1);
+        assert!(rt.find("settings-eq-unavailable").is_some());
+        assert!(rt.find("settings-eq-open").is_none());
+        assert!(rt.find("settings-transitions-unavailable").is_some());
+        assert!(rt.find("settings-loudness-unavailable").is_some());
+        assert!(rt.find("settings-sing-along-unavailable").is_some());
+        assert!(rt.find("output-toggle").is_none());
+        let vol = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("vol-hit"))
+            .expect("vol-hit");
+        assert_eq!(vol.role, "note");
+    }
+
+    #[test]
+    fn external_eq_section_controls_musicapp_and_hides_on_musickit() {
+        use std::sync::Mutex;
+        use lyra_core::{
+            BackendCapabilities, Credentials, DrmAccount, DrmAuthStep, Error, ExternalEqState,
+            LosslessStatus, Playback, PlaybackPref, PlayerStatus, StreamQuality, Track,
+        };
+
+        struct MockMusicAppPb {
+            eq: Mutex<ExternalEqState>,
+        }
+        impl Playback for MockMusicAppPb {
+            fn capabilities(&self) -> BackendCapabilities {
+                BackendCapabilities {
+                    per_app_volume: true,
+                    external_eq: true,
+                    seeking: true,
+                    ..Default::default()
+                }
+            }
+            fn play(&self, _: &Track, _: PlaybackPref, _: u64) -> lyra_core::Result<StreamQuality> {
+                Ok(StreamQuality::default())
+            }
+            fn pause(&self) -> lyra_core::Result<()> {
+                Ok(())
+            }
+            fn resume(&self) -> lyra_core::Result<()> {
+                Ok(())
+            }
+            fn stop(&self) -> lyra_core::Result<()> {
+                Ok(())
+            }
+            fn seek(&self, _: u64) -> lyra_core::Result<()> {
+                Ok(())
+            }
+            fn set_volume(&self, _: u8) -> lyra_core::Result<()> {
+                Ok(())
+            }
+            fn status(&self) -> lyra_core::Result<PlayerStatus> {
+                Ok(PlayerStatus::default())
+            }
+            fn prefetch(&self, _: &[Track], _: PlaybackPref) -> lyra_core::Result<()> {
+                Ok(())
+            }
+            fn lossless_status(&self) -> lyra_core::Result<LosslessStatus> {
+                Ok(LosslessStatus::default())
+            }
+            fn drm_sign_in(&self, _: &str, _: &str) -> lyra_core::Result<DrmAuthStep> {
+                Err(Error::Other("unused".into()))
+            }
+            fn drm_submit_code(&self, _: &str) -> lyra_core::Result<DrmAuthStep> {
+                Err(Error::Other("unused".into()))
+            }
+            fn drm_sign_out(&self) -> lyra_core::Result<()> {
+                Ok(())
+            }
+            fn drm_account(&self) -> lyra_core::Result<DrmAccount> {
+                Err(Error::Other("unused".into()))
+            }
+            fn set_credentials(&self, _: &Credentials) -> lyra_core::Result<()> {
+                Ok(())
+            }
+            fn external_eq_state(&self) -> lyra_core::Result<ExternalEqState> {
+                Ok(self.eq.lock().unwrap().clone())
+            }
+            fn set_external_eq_enabled(&self, enabled: bool) -> lyra_core::Result<()> {
+                self.eq.lock().unwrap().enabled = enabled;
+                Ok(())
+            }
+            fn set_external_eq_preset(&self, name: &str) -> lyra_core::Result<()> {
+                let mut st = self.eq.lock().unwrap();
+                st.current_preset = name.to_string();
+                st.editable_bands = name == "Manual";
+                if name == "Rock" {
+                    st.bands = [5.0, 4.0, 3.0, 1.5, -0.5, -1.5, 0.5, 2.5, 3.5, 4.5];
+                }
+                Ok(())
+            }
+        }
+
+        let pb = Arc::new(MockMusicAppPb {
+            eq: Mutex::new(ExternalEqState {
+                enabled: false,
+                current_preset: "Flat".into(),
+                presets: vec!["Manual".into(), "Flat".into(), "Rock".into()],
+                preamp: 0.0,
+                bands: [0.0; 10],
+                editable_bands: false,
+            }),
+        });
+        let mut app = Lyra::new(Backend::with_playback(pb.clone()), Saved::default());
+        app.sync = true;
+        app.go(Page::Settings);
+        app.refresh_external_eq();
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1060.0, 2400.0), Env::default());
+        rt.frame(0.1);
+        assert!(rt.find("settings-musicapp-eq").is_some());
+        assert!(rt.find("settings-eq-unavailable").is_none());
+        assert!(rt.find("settings-eq-open").is_none());
+        assert!(rt.find("musicapp-eq-switch").is_some());
+
+        // Built-in preset bands are read-only ("note").
+        let b0 = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("musicapp-eq-band-0"))
+            .expect("musicapp-eq-band-0");
+        assert_eq!(b0.role, "note");
+
+        // Toggle EQ on -> updates backend state.
+        rt.click("musicapp-eq-switch");
+        rt.frame(0.1);
+        assert!(pb.eq.lock().unwrap().enabled);
+
+        // Open preset menu and pick Rock -> updates backend state.
+        rt.click("musicapp-eq-preset-btn");
+        rt.frame(0.1);
+        assert!(rt.find("musicapp-eq-preset-menu").is_some());
+        rt.click("musicapp-eq-p-2");
+        rt.frame(0.1);
+        assert_eq!(pb.eq.lock().unwrap().current_preset, "Rock");
+
+        // External preset change in Music.app is reflected on Refresh.
+        pb.eq.lock().unwrap().current_preset = "Manual".into();
+        pb.eq.lock().unwrap().editable_bands = true;
+        rt.click("musicapp-eq-refresh");
+        rt.frame(0.1);
+        assert_eq!(
+            rt.state.external_eq.ready().unwrap().current_preset,
+            "Manual"
+        );
+        let b0 = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("musicapp-eq-band-0"))
+            .expect("musicapp-eq-band-0");
+        assert_eq!(b0.role, "slider");
+    }
+
+    #[test]
+    fn audio_variant_metadata_popover_shows_available_formats_without_active_specs() {
+        use lyra_core::{
+            AudioTraits, AudioVariant, BackendCapabilities, Credentials, DrmAccount, DrmAuthStep,
+            Error, LosslessStatus, Playback, PlaybackPref, PlayerStatus, StreamQuality, Track,
+        };
+
+        struct MockMusicKitPb;
+        impl Playback for MockMusicKitPb {
+            fn capabilities(&self) -> BackendCapabilities {
+                BackendCapabilities {
+                    audio_variant_metadata: true,
+                    custom_queue: true,
+                    seeking: true,
+                    ..Default::default()
+                }
+            }
+            fn play(&self, _: &Track, _: PlaybackPref, _: u64) -> lyra_core::Result<StreamQuality> {
+                Ok(StreamQuality {
+                    codec: "musickit".into(),
+                    ..Default::default()
+                })
+            }
+            fn pause(&self) -> lyra_core::Result<()> {
+                Ok(())
+            }
+            fn resume(&self) -> lyra_core::Result<()> {
+                Ok(())
+            }
+            fn stop(&self) -> lyra_core::Result<()> {
+                Ok(())
+            }
+            fn seek(&self, _: u64) -> lyra_core::Result<()> {
+                Ok(())
+            }
+            fn set_volume(&self, _: u8) -> lyra_core::Result<()> {
+                Ok(())
+            }
+            fn status(&self) -> lyra_core::Result<PlayerStatus> {
+                Ok(PlayerStatus::default())
+            }
+            fn prefetch(&self, _: &[Track], _: PlaybackPref) -> lyra_core::Result<()> {
+                Ok(())
+            }
+            fn lossless_status(&self) -> lyra_core::Result<LosslessStatus> {
+                Ok(LosslessStatus::default())
+            }
+            fn drm_sign_in(&self, _: &str, _: &str) -> lyra_core::Result<DrmAuthStep> {
+                Err(Error::Other("unused".into()))
+            }
+            fn drm_submit_code(&self, _: &str) -> lyra_core::Result<DrmAuthStep> {
+                Err(Error::Other("unused".into()))
+            }
+            fn drm_sign_out(&self) -> lyra_core::Result<()> {
+                Ok(())
+            }
+            fn drm_account(&self) -> lyra_core::Result<DrmAccount> {
+                Err(Error::Other("unused".into()))
+            }
+            fn set_credentials(&self, _: &Credentials) -> lyra_core::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut app = Lyra::new(Backend::with_playback(Arc::new(MockMusicKitPb)), Saved::default());
+        app.sync = true;
+        app.now = Some(Track {
+            id: "i.1".into(),
+            title: "Track".into(),
+            traits: AudioTraits {
+                lossless: true,
+                hi_res_lossless: false,
+                atmos: true,
+            },
+            audio_variants: vec![AudioVariant::Lossless, AudioVariant::DolbyAtmos],
+            ..Default::default()
+        });
+        app.quality = Some(StreamQuality {
+            codec: "musickit".into(),
+            ..Default::default()
+        });
+        app.go(Page::Settings);
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.1);
+        // MusicKit MUST NOT show Music.app EQ controls.
+        assert!(rt.find("settings-musicapp-eq").is_none());
+        assert!(rt.find("settings-eq-unavailable").is_some());
+        // Available formats badge opens honest popover with NO codec/bit-depth/sample-rate rows.
+        assert!(rt.find("bar-quality").is_some());
+        rt.click("bar-quality");
+        rt.frame(0.1);
+        assert!(rt.find("quality-popover").is_some());
+        assert!(rt.find("qp-available-variants").is_some());
+        assert!(rt.find("qp-codec").is_none());
+        assert!(rt.find("qp-depth").is_none());
+        assert!(rt.find("qp-rate").is_none());
     }
 }

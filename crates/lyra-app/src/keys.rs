@@ -46,6 +46,9 @@ pub fn on_key(s: &mut Lyra, e: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if e.is_command('n') {
+        if !s.be.catalog.can_edit_playlists() {
+            return false;
+        }
         if s.new_playlist.is_none() {
             let tracks = s
                 .add_playlist
@@ -123,6 +126,7 @@ pub fn on_key(s: &mut Lyra, e: &KeyEvent, tx: &mut Tx) -> bool {
         }
         Key::Escape if s.duplicates.is_some() => s.close_duplicates(),
         Key::Escape if s.info_sheet.is_some() => s.close_track_info(),
+        Key::Escape if s.external_eq_menu_open => s.external_eq_menu_open = false,
         Key::Escape if s.eq_preset_menu_open => s.eq_preset_menu_open = false,
         Key::Escape if s.eq_open => s.close_equalizer(),
         Key::Escape if s.output_picker_open => s.close_output_picker(),

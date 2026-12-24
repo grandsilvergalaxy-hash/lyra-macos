@@ -6,7 +6,8 @@ use std::fmt::Write as _;
 use std::rc::Rc;
 
 use lyra_core::{
-    Album, Artist, Artwork, AudioTraits, Item, Playlist, Station, StreamQuality, Track,
+    Album, Artist, Artwork, AudioTraits, AudioVariant, Item, Playlist, Station, StreamQuality,
+    Track,
 };
 use rune::tok::TextStyle;
 use rune::{
@@ -774,6 +775,60 @@ pub fn trait_badges(key: &str, traits: AudioTraits, t: Theme) -> El {
                 monochrome_badge(&format!("{key}-atmos"), &icons::DOLBY, "Dolby Atmos", t)
             }),
         )
+}
+
+/// Renders explicit available format variant badges (e.g. from MusicKit `Song.audioVariants`).
+/// Represents available formats only — never active stream quality.
+pub fn available_variant_badges(key: &str, variants: &[AudioVariant], t: Theme) -> El {
+    let mut r = row().key(key).gap(6.0).center_y().flex_wrap();
+    for (idx, v) in variants.iter().enumerate() {
+        let icon = match v {
+            AudioVariant::Lossless | AudioVariant::HiResLossless => &icons::WAVE,
+            AudioVariant::DolbyAtmos | AudioVariant::DolbyAudio => &icons::DOLBY,
+            AudioVariant::SpatialAudio => &icons::SPEAKER,
+            AudioVariant::LossyStereo => &icons::NOTE,
+        };
+        r = r.child(monochrome_badge(
+            &format!("{key}-v-{idx}"),
+            icon,
+            v.label(),
+            t,
+        ));
+    }
+    r
+}
+
+/// Best single compact badge describing available formats for a track when the active backend
+/// only exposes metadata variants (never infers Hi-Res from Lossless or bit depth/sample rate).
+pub fn primary_available_variant(tr: &Track) -> Option<(&'static Icon, &'static str)> {
+    if !tr.audio_variants.is_empty() {
+        let v = [
+            AudioVariant::HiResLossless,
+            AudioVariant::Lossless,
+            AudioVariant::DolbyAtmos,
+            AudioVariant::DolbyAudio,
+            AudioVariant::SpatialAudio,
+            AudioVariant::LossyStereo,
+        ]
+        .into_iter()
+        .find(|cand| tr.audio_variants.contains(cand))?;
+        let icon = match v {
+            AudioVariant::Lossless | AudioVariant::HiResLossless => &icons::WAVE,
+            AudioVariant::DolbyAtmos | AudioVariant::DolbyAudio => &icons::DOLBY,
+            AudioVariant::SpatialAudio => &icons::SPEAKER,
+            AudioVariant::LossyStereo => &icons::NOTE,
+        };
+        return Some((icon, v.short_label()));
+    }
+    if tr.traits.hi_res_lossless {
+        Some((&icons::WAVE, "Hi-Res"))
+    } else if tr.traits.lossless {
+        Some((&icons::WAVE, "Lossless"))
+    } else if tr.traits.atmos {
+        Some((&icons::DOLBY, "Atmos"))
+    } else {
+        None
+    }
 }
 
 fn explicit_badge_sized(side: f32, radius: f32, font_size: f32, fill: Color, ink: Color) -> El {

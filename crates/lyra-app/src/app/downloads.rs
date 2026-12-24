@@ -910,9 +910,13 @@ mod tests {
         assert_eq!(app.lastfm.queued_count, 1);
         assert!(!app.lastfm.flushing);
 
-        // Update checks must be blocked offline.
+        // Update checks must be blocked offline (and disabled completely on macOS).
         app.check_for_updates();
-        assert!(matches!(app.update.ui, crate::app::UpdateUi::Failed(_)));
+        if crate::update::UPSTREAM_UPDATES_SUPPORTED {
+            assert!(matches!(app.update.ui, crate::app::UpdateUi::Failed(_)));
+        } else {
+            assert!(matches!(app.update.ui, crate::app::UpdateUi::Idle));
+        }
 
         assert_eq!(
             cat.calls.load(Ordering::SeqCst),

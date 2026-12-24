@@ -1,6 +1,8 @@
 # Lyra — Native macOS Apple Silicon (`aarch64-apple-darwin`) Port
 
-Status: **Experimental local build verified on Apple M2 Pro (macOS 27.3, arm64, Swift 6.4.4, Command Line Tools only).**
+Status: **Unofficial local build verified on Apple M2 Pro (macOS 27.3, arm64, Swift 6.4.4, Command Line Tools only).**
+
+> See [`README.md`](README.md) for the user-facing overview, limitations, and manual update steps.
 
 ## Build & Run (No Paid Apple Developer Membership Required)
 
@@ -39,8 +41,9 @@ dist/Lyra.app/Contents/MacOS/lyra --mock
 |---|---|---|
 | `crates/lyra-fairplay` | `build.rs` skips `guard.c` and ELF `sret_aarch64.S` outside `linux`/`android`. Added `src/android_stub.rs` for non-Linux targets; gated `android/aarch64` discovery in `paths.rs`. | **Unchanged** — Linux `libhybris` + FairPlay path untouched. |
 | `crates/lyra-audio` | Moved `pipewire` to `[target.'cfg(target_os = "linux")'.dependencies]`. Added non-Linux stubs `devices_stub.rs` and `output_stub.rs`; gated `rates.rs`, `Error::PipeWire`, `wake_tx`, and `volume::props_pod`. | **Unchanged** — PipeWire backend untouched. |
-| `crates/lyra-musickit` *(new)* | Experimental Swift bridge (`swift/LyraMusicKit.swift`, built via `swiftc` in `build.rs`) implementing `lyra_core::Catalog` and `lyra_core::Playback` over Apple's `MusicKit` (`MusicAuthorization`, `MusicSubscription`, `MusicLibraryRequest`, `ApplicationMusicPlayer.shared`). | **Zero impact** — only pulled into `lyra-app` under `[target.'cfg(target_os = "macos")'.dependencies]`. |
-| `crates/lyra-app` | `backend.rs` selects `MusicKitCatalog` + `MusicKitPlayback` on `target_os = "macos"` (`--mock` unchanged). `app/account.rs` uses `MusicAuthorization`/`MusicSubscription` directly instead of Android FairPlay setup/token linking. `app/prefs.rs` defaults macOS to Library → Albums. `ui/settings.rs` renders an honest MusicKit status & feature-availability card. | **Unchanged** — Linux account/FairPlay/updater flow untouched. |
+| `crates/lyra-musickit` *(new)* | Swift bridge (`swift/LyraMusicKit.swift`, built via `swiftc` in `build.rs`) implementing `lyra_core::Catalog` and `lyra_core::Playback` over Apple's `MusicKit` (`MusicAuthorization`, `MusicSubscription`, `MusicLibraryRequest`, `ApplicationMusicPlayer.shared`), including direct catalog song playback from public iTunes Search metadata and `Song.audioVariants` encoding. | **Zero impact** — only pulled into `lyra-app` under `[target.'cfg(target_os = "macos")'.dependencies]`. |
+| `crates/lyra-mpris` | Added `build.rs`, `src/macos.rs`, and `swift/LyraMediaControls.swift` for native `MPNowPlayingInfoCenter` / `MPRemoteCommandCenter` media controls on macOS. | **Unchanged** — Linux D-Bus/MPRIS2 path untouched; `build.rs` exits immediately outside macOS. |
+| `crates/lyra-app` | `backend.rs` selects `MusicKitCatalog` + `MusicKitPlayback` (with optional `lyra-musicapp` hybrid fallback) on `target_os = "macos"` (`--mock` unchanged). `app/account.rs` uses `MusicAuthorization`/`MusicSubscription`. `app/prefs.rs` defaults macOS to Library → Albums. `update.rs`/`app/updates.rs`/`ui/settings.rs` disable the upstream Linux updater on macOS (`UPSTREAM_UPDATES_SUPPORTED`). `ui/menu.rs`/`ui/playlists.rs`/`app/playlist_edit.rs` hide unsupported playlist writes when `!catalog.can_edit_playlists()`. | **Unchanged** — Linux account/FairPlay/playlist/updater flow untouched. |
 | `packaging/macos/Info.plist`, `scripts/build-macos.sh` | Bundles `dist/Lyra.app` with `NSAppleMusicUsageDescription`, `LSMinimumSystemVersion = 14.0`, and ad-hoc signing (`codesign --force --sign -`). | Linux-only packaging untouched. |
 
 ---
@@ -77,14 +80,20 @@ dist/Lyra.app/Contents/MacOS/lyra --mock
   - Offline encrypted catalog downloads
   - Audio output device picker (controlled by macOS Sound settings)
   - In-app volume slider (controlled by macOS system volume)
-- **Other macOS gaps not yet implemented:**
+- **Current macOS status updates (since initial MusicKit bring-up):**
+  - Direct full-song playback and multi-track queuing of non-library catalog tracks via `ApplicationMusicPlayer.shared` (decoded from public iTunes Search metadata; no dev token, no WebKit, no temporary playlists, no library modifications).
+  - Catalog auto-start bug resolved by treating transitional `.paused`/`.stopped` states during `prepareToPlay()` as `Loading` (`isStartingPlay` + `waitForPlayingTransition` in `LyraMusicKit.swift`, and ignoring `Paused` while `Loading` in `app/playback.rs`).
+  - Native macOS Now Playing & media keys implemented via `MPNowPlayingInfoCenter` / `MPRemoteCommandCenter` in `crates/lyra-mpris`.
+  - Music.app native EQ control (enable/disable, presets, Manual preamp/bands) available when `Music.app` fallback mode is active.
+  - Available `Song.audioVariants` badges exposed honestly without claiming active stream codec, bit depth, or sample rate.
+  - Playlist editing is honestly disabled and hidden on macOS (`MusicLibrary` write APIs are `@available(macOS, unavailable)` and Apple Music API writes require a paid developer token).
+  - Upstream Linux software updater is disabled on macOS (`UPSTREAM_UPDATES_SUPPORTED = !cfg!(target_os = "macos")`).
+- **Remaining macOS gaps not yet implemented:**
   - `ApplicationMusicPlayer` playback test inside bare `cargo test` binary hangs because `cargo test` lacks an `.app` bundle (`Info.plist`) and AppKit runloop — the `live_musickit_bridge_smoke` test is marked `#[ignore]`; playback must be tested inside a `.app` bundle.
-  - Native macOS Now Playing / Media Keys (`MPNowPlayingInfoCenter` / `MPRemoteCommandCenter` in `lyra-mpris`) is currently stubbed.
   - Native macOS notifications (`UNUserNotificationCenter`) are currently stubbed.
   - CoreAudio direct PCM output for unencrypted local/uploaded files is currently stubbed (`output_stub.rs`).
   - App icon (`.icns`) and `.dmg` packaging are not yet added.
   - Note: on restart, cached `~/Library/Caches/lyra/startup/albums.json` holds ephemeral `musicKit://artwork/transient/...` URLs from the previous process until `reload_for_account()` refreshes the library list in-memory.
-  - Interactive manual verification still recommended inside `open dist/Lyra.app`: playing directly from `Library → Songs`, playing `Album[3]` (the Apple Music streaming album), confirming the clear `Code=6` toast on the other 5 uploaded albums, and confirming automatic next-track progression at song end.
 
 ### Distribution & Paid Account Requirements (Not Needed for Local Builds)
 
