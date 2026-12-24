@@ -139,7 +139,11 @@ fn main() {
     let code = if headless {
         app.init(move || {
             let offline = saved.offline_mode;
-            let mut s = Lyra::new(Backend::for_launch(mock, offline), saved);
+            #[cfg(target_os = "macos")]
+            let be = Backend::for_launch(mock, offline, saved.musicapp_catalog);
+            #[cfg(not(target_os = "macos"))]
+            let be = Backend::for_launch(mock, offline);
+            let mut s = Lyra::new(be, saved);
             s.sync = true;
             s
         })
@@ -149,7 +153,11 @@ fn main() {
         match app
             .init(move || {
                 let offline = saved.offline_mode;
-                let mut s = Lyra::new(Backend::for_launch(mock, offline), saved);
+                #[cfg(target_os = "macos")]
+                let be = Backend::for_launch(mock, offline, saved.musicapp_catalog);
+                #[cfg(not(target_os = "macos"))]
+                let be = Backend::for_launch(mock, offline);
+                let mut s = Lyra::new(be, saved);
                 s.sync = false;
                 s.handle = Some(handle.clone());
                 s.start_mpris(handle.clone());
@@ -167,7 +175,7 @@ fn main() {
     };
     // Once FairPlay has loaded, its Android libraries hang in exit handlers, and C
     // destructors (such as aws-lc's global DRBG teardown) race live `rune-task` workers.
-    #[cfg(feature = "real")]
+    #[cfg(all(feature = "real", not(target_os = "macos")))]
     if !mock {
         lyra_player::exit(code);
     }

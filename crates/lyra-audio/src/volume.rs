@@ -1,8 +1,12 @@
 //! Volume slider mapping and the PipeWire Props param that applies it.
 
+#[cfg(target_os = "linux")]
 use crate::{Error, Result};
+#[cfg(target_os = "linux")]
 use pipewire::spa;
+#[cfg(target_os = "linux")]
 use spa::pod::{Object, Property, PropertyFlags, Value, ValueArray, serialize::PodSerializer};
+#[cfg(target_os = "linux")]
 use std::io::Cursor;
 
 /// Clamps a slider position to 0.0..=1.0. Non-finite input is None.
@@ -20,6 +24,7 @@ pub fn volume_gain(volume: f32) -> f32 {
 }
 
 /// A Props param setting every channel volume to `gain`.
+#[cfg(target_os = "linux")]
 pub(crate) fn props_pod(gain: f32, channels: usize) -> Result<Vec<u8>> {
     let value = Value::Object(Object {
         type_: spa::sys::SPA_TYPE_OBJECT_Props,

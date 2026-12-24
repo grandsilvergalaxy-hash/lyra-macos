@@ -1,0 +1,15 @@
+[package]
+name = "lyra-musickit"
+description = "Experimental macOS MusicKit bridge (Swift ApplicationMusicPlayer & MusicLibraryRequest)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+lyra-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+ureq.workspace = true

@@ -1,4 +1,8 @@
 fn main() {
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if !matches!(target_os.as_str(), "linux" | "android") {
+        return;
+    }
     println!("cargo::rerun-if-changed=src/android/guard.c");
     println!("cargo::rerun-if-changed=src/android/sret_aarch64.S");
     let mut build = cc::Build::new();

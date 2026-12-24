@@ -118,6 +118,10 @@ pub struct Saved {
     pub media_cache_gib: u32,
     /// Play exclusively from pinned downloads, skip network requests, and preserve FairPlay keys.
     pub offline_mode: bool,
+    /// macOS only: opt-in experimental Music.app hybrid backend for non-library catalog
+    /// search (iTunes Search/Lookup) and verified album-context playback. Default: false.
+    #[serde(default)]
+    pub musicapp_catalog: bool,
     pub reduce_motion: bool,
     /// Opaque chrome instead of Liquid Glass (also follows the system setting).
     pub reduce_transparency: bool,
@@ -187,7 +191,11 @@ pub struct Saved {
 impl Default for Saved {
     fn default() -> Self {
         Saved {
-            page: Page::Home,
+            page: if cfg!(target_os = "macos") {
+                Page::Library(super::LibTab::Albums)
+            } else {
+                Page::Home
+            },
             volume: 0.8,
             autoplay: true,
             listening_history: true,
@@ -198,6 +206,7 @@ impl Default for Saved {
             sidebar_open: true,
             media_cache_gib: 2,
             offline_mode: false,
+            musicapp_catalog: false,
             reduce_motion: false,
             reduce_transparency: false,
             appearance: Appearance::Dark,
@@ -255,6 +264,7 @@ impl Lyra {
             sidebar_open: self.sidebar_open,
             media_cache_gib: self.media_cache_gib,
             offline_mode: self.offline_mode,
+            musicapp_catalog: self.musicapp_catalog,
             reduce_motion: self.reduce_motion,
             reduce_transparency: self.reduce_transparency,
             appearance: self.appearance,
@@ -374,6 +384,7 @@ pub fn saved_from_value(value: &serde_json::Value) -> Saved {
         sidebar_open: field!(sidebar_open),
         media_cache_gib: field!(media_cache_gib).min(10),
         offline_mode: field!(offline_mode),
+        musicapp_catalog: field!(musicapp_catalog),
         reduce_motion: field!(reduce_motion),
         reduce_transparency: field!(reduce_transparency),
         appearance: field!(appearance),
@@ -736,6 +747,23 @@ mod tests {
         assert!(saved_from_value(&serde_json::to_value(&saved).unwrap()).offline_mode);
         let back: Saved = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
         assert!(back.offline_mode);
+    }
+
+    #[test]
+    fn musicapp_catalog_defaults_off_and_round_trips() {
+        assert!(!saved_from_value(&serde_json::json!({})).musicapp_catalog);
+        assert!(
+            !saved_from_value(&serde_json::json!({"musicapp_catalog": "yes"})).musicapp_catalog
+        );
+        let bare: Saved = serde_json::from_str("{}").unwrap();
+        assert!(!bare.musicapp_catalog);
+        let saved = Saved {
+            musicapp_catalog: true,
+            ..Saved::default()
+        };
+        assert!(saved_from_value(&serde_json::to_value(&saved).unwrap()).musicapp_catalog);
+        let back: Saved = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+        assert!(back.musicapp_catalog);
     }
 
     #[test]

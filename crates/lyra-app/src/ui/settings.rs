@@ -1499,6 +1499,10 @@ fn quality_card(s: &Lyra, t: Theme) -> El {
 }
 
 fn account_card(s: &Lyra, w: f32, t: Theme) -> El {
+    #[cfg(target_os = "macos")]
+    if !s.be.mock {
+        return musickit_account_card(s, t);
+    }
     let mut c = settings_card("account", t).child(card_head(
         "Apple Music account",
         if s.be.mock {
@@ -1592,6 +1596,58 @@ fn account_card(s: &Lyra, w: f32, t: Theme) -> El {
         c = c.child(status_row(t.amber, notice.as_str(), None, t));
     }
     c.child(sign_in_form(s, "Sign in", w, t))
+}
+
+#[cfg(target_os = "macos")]
+fn musickit_account_card(s: &Lyra, t: Theme) -> El {
+    let mut c = settings_card("account", t).child(card_head(
+        "Apple Music (macOS MusicKit — Experimental)",
+        "Uses native Apple MusicKit without requiring a paid Apple Developer membership or developer token. Authorization uses macOS Media & Apple Music privacy permission.",
+        t,
+    ));
+    let (dot, msg) = match &s.settings.lossless {
+        Load::Ready(l) if l.active => (t.green, l.detail.clone()),
+        Load::Ready(l) => (t.amber, l.detail.clone()),
+        Load::Failed(e) => (t.red, e.clone()),
+        _ => (t.amber, "Checking MusicKit authorization & subscription…".to_string()),
+    };
+    let refresh = secondary_btn("mk-refresh", None, "Refresh / Authorize", t).on_press(
+        |s: &mut Lyra| {
+            s.restore_account();
+        },
+    );
+    c = c.child(status_row(dot, msg, Some(refresh), t));
+    c = c.child(kit::divider_subtle(t));
+    c = c.child(toggle_row_badge(
+        "musicapp-catalog-switch",
+        "Experimental catalog playback (Music.app)",
+        Some(kit::beta_badge("musicapp-beta", t)),
+        "Opt-in hybrid mode: searches public iTunes Search/Lookup APIs and controls macOS Music.app in the background for non-library album tracks (~7–9s verified track selection, app-specific volume). Requires macOS Automation permission. Library tracks stay on MusicKit. Catalog playlists and custom multi-song queues are not supported.",
+        s.musicapp_catalog,
+        t,
+        Lyra::toggle_musicapp_catalog,
+    ));
+    c = c.child(
+        col()
+            .gap(4.0)
+            .pt(4.0)
+            .child(kit::label_wrap(
+                "Available on macOS (default MusicKit, no developer token): MusicKit authorization, subscription status, Library browsing (Songs, Albums, Artists, Playlists), and full-song playback of library tracks via ApplicationMusicPlayer.",
+                theme::SMALL,
+                t.text2,
+            ))
+            .child(kit::label_wrap(
+                "Unavailable without a paid Apple Developer MusicKit token: Home, New, Radio, synced Lyrics, catalog playlists (order unverified), custom multi-song catalog queues, and Add to Library.",
+                theme::SMALL,
+                t.text3,
+            ))
+            .child(kit::label_wrap(
+                "Unavailable with black-box DRM playback: 10-band EQ, Sing-Along, AutoMix, Sound Check DSP, binaural Atmos, offline catalog downloads, output device picker, and MusicKit per-player volume (app-specific volume works only when Music.app plays a catalog track).",
+                theme::SMALL,
+                t.text3,
+            )),
+    );
+    c
 }
 
 fn setup_block(s: &Lyra, t: Theme) -> El {

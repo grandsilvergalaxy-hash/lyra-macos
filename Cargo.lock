@@ -2111,6 +2111,8 @@ dependencies = [
  "lyra-apple",
  "lyra-core",
  "lyra-mpris",
+ "lyra-musicapp",
+ "lyra-musickit",
  "lyra-player",
  "lyra-scrobble",
  "rune",
@@ -2209,6 +2211,29 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "zbus",
+]
+
+[[package]]
+name = "lyra-musicapp"
+version = "0.6.4"
+dependencies = [
+ "log",
+ "lyra-core",
+ "serde",
+ "serde_json",
+ "ureq",
+ "url",
+]
+
+[[package]]
+name = "lyra-musickit"
+version = "0.6.4"
+dependencies = [
+ "log",
+ "lyra-core",
+ "serde",
+ "serde_json",
+ "ureq",
 ]
 
 [[package]]

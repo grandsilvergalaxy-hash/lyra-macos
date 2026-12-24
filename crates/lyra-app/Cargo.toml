@@ -43,3 +43,7 @@ rustix = { version = "1", features = ["net", "process"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+lyra-musickit = { workspace = true }
+lyra-musicapp = { workspace = true }

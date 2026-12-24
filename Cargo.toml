@@ -7,6 +7,8 @@ members = [
     "crates/lyra-fairplay",
     "crates/lyra-player",
     "crates/lyra-apple",
+    "crates/lyra-musickit",
+    "crates/lyra-musicapp",
     "crates/lyra-mpris",
     "crates/lyra-scrobble",
     "crates/lyra-app",
@@ -31,6 +33,8 @@ lyra-stream = { path = "crates/lyra-stream" }
 lyra-fairplay = { path = "crates/lyra-fairplay" }
 lyra-audio = { path = "crates/lyra-audio" }
 lyra-player = { path = "crates/lyra-player" }
+lyra-musickit = { path = "crates/lyra-musickit" }
+lyra-musicapp = { path = "crates/lyra-musicapp" }
 lyra-mpris = { path = "crates/lyra-mpris" }
 lyra-scrobble = { path = "crates/lyra-scrobble" }
 

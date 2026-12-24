@@ -169,6 +169,25 @@ impl Lyra {
             self.show_error_toast("No songs are available to play.");
             return;
         }
+        #[cfg(target_os = "macos")]
+        if self.musicapp_catalog && !self.be.mock {
+            let mut itunes_albums = std::collections::HashSet::new();
+            for tr in self
+                .queue
+                .current()
+                .into_iter()
+                .chain(self.queue.upcoming_refs(50))
+            {
+                if tr.id.starts_with("itunes:")
+                    && let Some(alb) = &tr.album_id
+                {
+                    itunes_albums.insert(alb.as_str());
+                }
+            }
+            if itunes_albums.len() > 1 {
+                self.show_info_toast(lyra_musicapp::UNSUPPORTED_QUEUE_MSG);
+            }
+        }
         if let Some((prev_track, listened_ms)) = prev
             && listened_ms >= 3_000
         {
@@ -849,6 +868,9 @@ impl Lyra {
     }
 
     pub fn set_volume(&mut self, v: f32) {
+        if cfg!(target_os = "macos") && !self.be.mock && !self.be.musicapp_playback_active() {
+            return;
+        }
         self.volume = v.clamp(0.0, 1.0);
         let vol = (self.volume * 100.0).round() as u8;
         self.spawn(

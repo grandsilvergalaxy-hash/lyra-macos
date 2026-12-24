@@ -5,8 +5,323 @@
 //! uses exactly the signatures in `crates/README.md`.
 
 use std::sync::Arc;
+#[cfg(all(feature = "real", target_os = "macos"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use lyra_core::{Catalog, Credentials, Playback};
+
+#[cfg(all(feature = "real", target_os = "macos"))]
+struct HybridState {
+    enabled: AtomicBool,
+    musicapp_active: AtomicBool,
+    musicapp_pb: lyra_musicapp::MusicAppPlayback,
+}
+
+/// Hybrid macOS catalog: `MusicKit` is default for library browsing and all requests
+/// when experimental `Music.app` catalog mode is off. When opted in, search and `itunes:`
+/// album/artist lookups route to the public iTunes Search/Lookup APIs.
+#[cfg(all(feature = "real", target_os = "macos"))]
+#[derive(Clone)]
+struct HybridCatalog {
+    musickit: lyra_musickit::MusicKitCatalog,
+    musicapp: lyra_musicapp::MusicAppCatalog,
+    state: Arc<HybridState>,
+}
+
+#[cfg(all(feature = "real", target_os = "macos"))]
+impl HybridCatalog {
+    fn enabled(&self) -> bool {
+        self.state.enabled.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(all(feature = "real", target_os = "macos"))]
+impl Catalog for HybridCatalog {
+    fn home(&self) -> lyra_core::Result<Vec<lyra_core::Shelf>> {
+        self.musickit.home()
+    }
+
+    fn search(&self, query: &str) -> lyra_core::Result<lyra_core::SearchResults> {
+        if self.enabled() {
+            self.musicapp.search(query)
+        } else {
+            self.musickit.search(query)
+        }
+    }
+
+    fn suggestions(&self, query: &str) -> lyra_core::Result<Vec<String>> {
+        self.musickit.suggestions(query)
+    }
+
+    fn browse(&self) -> lyra_core::Result<lyra_core::BrowseHome> {
+        self.musickit.browse()
+    }
+
+    fn album(&self, id: &str) -> lyra_core::Result<lyra_core::Album> {
+        if lyra_musicapp::is_itunes_id(id) {
+            if self.enabled() {
+                self.musicapp.album(id)
+            } else {
+                Err(lyra_core::Error::Other(
+                    "Enable Experimental catalog playback (Music.app) in Settings to view catalog albums.".into(),
+                ))
+            }
+        } else {
+            self.musickit.album(id)
+        }
+    }
+
+    fn playlist(&self, id: &str) -> lyra_core::Result<lyra_core::Playlist> {
+        if lyra_musicapp::is_itunes_id(id) {
+            Err(lyra_core::Error::Other(
+                lyra_musicapp::UNSUPPORTED_PLAYLIST_MSG.into(),
+            ))
+        } else {
+            self.musickit.playlist(id)
+        }
+    }
+
+    fn artist(&self, id: &str) -> lyra_core::Result<lyra_core::Artist> {
+        if lyra_musicapp::is_itunes_id(id) {
+            if self.enabled() {
+                self.musicapp.artist(id)
+            } else {
+                Err(lyra_core::Error::Other(
+                    "Enable Experimental catalog playback (Music.app) in Settings to view catalog artists.".into(),
+                ))
+            }
+        } else {
+            self.musickit.artist(id)
+        }
+    }
+
+    fn lyrics(&self, track_id: &str) -> lyra_core::Result<lyra_core::Lyrics> {
+        self.musickit.lyrics(track_id)
+    }
+
+    fn library_playlists(&self) -> lyra_core::Result<Vec<lyra_core::Playlist>> {
+        self.musickit.library_playlists()
+    }
+
+    fn library_albums(&self) -> lyra_core::Result<Vec<lyra_core::Album>> {
+        self.musickit.library_albums()
+    }
+
+    fn library_songs(&self, offset: usize) -> lyra_core::Result<Vec<lyra_core::Track>> {
+        self.musickit.library_songs(offset)
+    }
+
+    fn library_songs_paged(
+        &self,
+        on_page: &mut dyn FnMut(Vec<lyra_core::Track>) -> bool,
+    ) -> lyra_core::Result<()> {
+        self.musickit.library_songs_paged(on_page)
+    }
+
+    fn recently_played(&self) -> lyra_core::Result<Vec<lyra_core::Item>> {
+        self.musickit.recently_played()
+    }
+
+    fn recently_added(&self) -> lyra_core::Result<Vec<lyra_core::Item>> {
+        self.musickit.recently_added()
+    }
+
+    fn add_to_library(&self, kind: lyra_core::LibraryAdd, id: &str) -> lyra_core::Result<()> {
+        if lyra_musicapp::is_itunes_id(id) {
+            Err(lyra_core::Error::Other(
+                lyra_musicapp::UNSUPPORTED_LIBRARY_ADD_MSG.into(),
+            ))
+        } else {
+            self.musickit.add_to_library(kind, id)
+        }
+    }
+
+    fn library_artists(&self) -> lyra_core::Result<Vec<lyra_core::Artist>> {
+        self.musickit.library_artists()
+    }
+
+    fn library_artist(&self, id: &str) -> lyra_core::Result<lyra_core::Artist> {
+        if lyra_musicapp::is_itunes_id(id) {
+            self.artist(id)
+        } else {
+            self.musickit.library_artist(id)
+        }
+    }
+
+    fn made_for_you(&self) -> lyra_core::Result<Vec<lyra_core::Playlist>> {
+        self.musickit.made_for_you()
+    }
+
+    fn image(&self, url: &str) -> lyra_core::Result<Vec<u8>> {
+        if lyra_musickit::is_musickit_artwork_url(url) {
+            self.musickit.image(url)
+        } else {
+            self.musicapp.image(url)
+        }
+    }
+
+    fn radio(&self) -> lyra_core::Result<lyra_core::RadioHome> {
+        self.musickit.radio()
+    }
+
+    fn station(&self, id: &str) -> lyra_core::Result<lyra_core::Station> {
+        self.musickit.station(id)
+    }
+
+    fn station_tracks(&self, id: &str, offset: usize) -> lyra_core::Result<lyra_core::StationTracks> {
+        self.musickit.station_tracks(id, offset)
+    }
+}
+
+/// Hybrid macOS playback: routes library tracks to `MusicKit` (`ApplicationMusicPlayer`)
+/// and non-library `itunes:` catalog tracks to `Music.app` when opted in.
+#[cfg(all(feature = "real", target_os = "macos"))]
+#[derive(Clone)]
+struct HybridPlayback {
+    musickit: lyra_musickit::MusicKitPlayback,
+    state: Arc<HybridState>,
+}
+
+#[cfg(all(feature = "real", target_os = "macos"))]
+impl HybridPlayback {
+    fn use_musicapp(&self) -> bool {
+        self.state.enabled.load(Ordering::Acquire)
+            && self.state.musicapp_active.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(all(feature = "real", target_os = "macos"))]
+impl Playback for HybridPlayback {
+    fn play(
+        &self,
+        track: &lyra_core::Track,
+        pref: lyra_core::PlaybackPref,
+        start_ms: u64,
+    ) -> lyra_core::Result<lyra_core::StreamQuality> {
+        if lyra_musicapp::is_itunes_id(&track.id) {
+            if !self.state.enabled.load(Ordering::Acquire) {
+                return Err(lyra_core::Error::Other(
+                    "Enable Experimental catalog playback (Music.app) in Settings to play non-library catalog tracks.".into(),
+                ));
+            }
+            let _ = self.musickit.pause();
+            self.state.musicapp_active.store(true, Ordering::Release);
+            match self.state.musicapp_pb.play(track, pref, start_ms) {
+                Ok(q) => Ok(q),
+                Err(e) => {
+                    self.state.musicapp_active.store(false, Ordering::Release);
+                    Err(e)
+                }
+            }
+        } else {
+            self.state.musicapp_pb.cancel_pending();
+            if self.state.musicapp_active.swap(false, Ordering::AcqRel) {
+                let _ = self.state.musicapp_pb.stop();
+            }
+            self.musickit.play(track, pref, start_ms)
+        }
+    }
+
+    fn pause(&self) -> lyra_core::Result<()> {
+        if self.use_musicapp() {
+            self.state.musicapp_pb.pause()
+        } else {
+            self.musickit.pause()
+        }
+    }
+
+    fn resume(&self) -> lyra_core::Result<()> {
+        if self.use_musicapp() {
+            self.state.musicapp_pb.resume()
+        } else {
+            self.musickit.resume()
+        }
+    }
+
+    fn stop(&self) -> lyra_core::Result<()> {
+        self.state.musicapp_pb.cancel_pending();
+        if self.state.musicapp_active.swap(false, Ordering::AcqRel) {
+            let _ = self.state.musicapp_pb.stop();
+        }
+        self.musickit.stop()
+    }
+
+    fn seek(&self, position_ms: u64) -> lyra_core::Result<()> {
+        if self.use_musicapp() {
+            self.state.musicapp_pb.seek(position_ms)
+        } else {
+            self.musickit.seek(position_ms)
+        }
+    }
+
+    fn set_volume(&self, volume: u8) -> lyra_core::Result<()> {
+        if self.use_musicapp() {
+            self.state.musicapp_pb.set_volume(volume)
+        } else {
+            self.musickit.set_volume(volume)
+        }
+    }
+
+    fn status(&self) -> lyra_core::Result<lyra_core::PlayerStatus> {
+        if self.use_musicapp() {
+            self.state.musicapp_pb.status()
+        } else {
+            self.musickit.status()
+        }
+    }
+
+    fn prefetch(
+        &self,
+        upcoming: &[lyra_core::Track],
+        pref: lyra_core::PlaybackPref,
+    ) -> lyra_core::Result<()> {
+        if self.use_musicapp() {
+            self.state.musicapp_pb.prefetch(upcoming, pref)
+        } else {
+            self.musickit.prefetch(upcoming, pref)
+        }
+    }
+
+    fn lossless_status(&self) -> lyra_core::Result<lyra_core::LosslessStatus> {
+        self.musickit.lossless_status()
+    }
+
+    fn drm_sign_in(&self, apple_id: &str, password: &str) -> lyra_core::Result<lyra_core::DrmAuthStep> {
+        self.musickit.drm_sign_in(apple_id, password)
+    }
+
+    fn drm_submit_code(&self, code: &str) -> lyra_core::Result<lyra_core::DrmAuthStep> {
+        self.musickit.drm_submit_code(code)
+    }
+
+    fn drm_sign_out(&self) -> lyra_core::Result<()> {
+        self.musickit.drm_sign_out()
+    }
+
+    fn drm_account(&self) -> lyra_core::Result<lyra_core::DrmAccount> {
+        self.musickit.drm_account()
+    }
+
+    fn set_credentials(&self, creds: &Credentials) -> lyra_core::Result<()> {
+        self.musickit.set_credentials(creds)
+    }
+
+    fn set_equalizer(&self, eq: &lyra_core::EqualizerSettings) -> lyra_core::Result<()> {
+        self.musickit.set_equalizer(eq)
+    }
+
+    fn set_transition_mode(&self, mode: lyra_core::TransitionMode) -> lyra_core::Result<()> {
+        self.musickit.set_transition_mode(mode)
+    }
+
+    fn set_loudness_norm(&self, settings: lyra_core::LoudnessSettings) -> lyra_core::Result<()> {
+        self.musickit.set_loudness_norm(settings)
+    }
+
+    fn set_sing_along(&self, settings: lyra_core::SingAlongSettings) -> lyra_core::Result<()> {
+        self.musickit.set_sing_along(settings)
+    }
+}
 
 #[derive(Clone)]
 pub struct Backend {
@@ -17,6 +332,8 @@ pub struct Backend {
     apple: Option<lyra_apple::AppleMusic>,
     #[cfg(feature = "real")]
     pub native: Option<Arc<lyra_player::NativePlayback>>,
+    #[cfg(all(feature = "real", target_os = "macos"))]
+    hybrid: Option<Arc<HybridState>>,
 }
 
 impl Backend {
@@ -29,6 +346,8 @@ impl Backend {
             apple: None,
             #[cfg(feature = "real")]
             native: None,
+            #[cfg(all(feature = "real", target_os = "macos"))]
+            hybrid: None,
         }
     }
 
@@ -43,7 +362,7 @@ impl Backend {
 
     /// Apple Music + native playback. Cheap: a saved FairPlay session restores on a
     /// background thread, so the window never waits for it.
-    #[cfg(feature = "real")]
+    #[cfg(all(feature = "real", not(target_os = "macos")))]
     pub fn real(creds: Credentials, offline_mode: bool) -> Self {
         let apple = lyra_apple::AppleMusic::new(creds);
         let native = Arc::new(lyra_player::NativePlayback::new_with_offline(offline_mode));
@@ -53,16 +372,85 @@ impl Backend {
             mock: false,
             apple: Some(apple),
             native: Some(native),
+            #[cfg(all(feature = "real", target_os = "macos"))]
+            hybrid: None,
         }
     }
 
+    /// Experimental macOS MusicKit backend (default) with optional opt-in
+    /// `Music.app` hybrid mode for non-library catalog search & album-context playback.
+    #[cfg(all(feature = "real", target_os = "macos"))]
+    pub fn real(_creds: Credentials, _offline_mode: bool, musicapp_catalog: bool) -> Self {
+        let state = Arc::new(HybridState {
+            enabled: AtomicBool::new(musicapp_catalog),
+            musicapp_active: AtomicBool::new(false),
+            musicapp_pb: lyra_musicapp::MusicAppPlayback::new(),
+        });
+        let musickit_cat = lyra_musickit::MusicKitCatalog::new();
+        let musickit_pb = lyra_musickit::MusicKitPlayback::new();
+        let musicapp_cat = lyra_musicapp::MusicAppCatalog::default();
+        Self {
+            catalog: Arc::new(HybridCatalog {
+                musickit: musickit_cat,
+                musicapp: musicapp_cat,
+                state: Arc::clone(&state),
+            }),
+            playback: Arc::new(HybridPlayback {
+                musickit: musickit_pb,
+                state: Arc::clone(&state),
+            }),
+            mock: false,
+            apple: None,
+            native: None,
+            hybrid: Some(state),
+        }
+    }
+
+    /// Updates the experimental `Music.app` catalog toggle at runtime on macOS.
+    pub fn set_musicapp_catalog(&self, enabled: bool) {
+        #[cfg(all(feature = "real", target_os = "macos"))]
+        if let Some(h) = &self.hybrid {
+            h.enabled.store(enabled, Ordering::Release);
+            if !enabled {
+                h.musicapp_pb.cancel_pending();
+                if h.musicapp_active.swap(false, Ordering::AcqRel) {
+                    let _ = h.musicapp_pb.stop();
+                }
+            }
+        }
+        #[cfg(not(all(feature = "real", target_os = "macos")))]
+        let _ = enabled;
+    }
+
+    /// True when `Music.app` is currently handling playback (so app-specific volume is active).
+    pub fn musicapp_playback_active(&self) -> bool {
+        #[cfg(all(feature = "real", target_os = "macos"))]
+        if let Some(h) = &self.hybrid {
+            return h.enabled.load(Ordering::Acquire)
+                && h.musicapp_active.load(Ordering::Acquire);
+        }
+        false
+    }
+
     /// Picks the backend for this launch: mock with `--mock` or without the `real` feature.
+    #[cfg(not(target_os = "macos"))]
     pub fn for_launch(mock_flag: bool, offline_mode: bool) -> Self {
         #[cfg(feature = "real")]
         if !mock_flag {
             return Self::real(Credentials::default(), offline_mode);
         }
         let _ = (mock_flag, offline_mode);
+        Self::mock()
+    }
+
+    /// Picks the backend for this launch on macOS (MusicKit default, optional Music.app hybrid).
+    #[cfg(target_os = "macos")]
+    pub fn for_launch(mock_flag: bool, offline_mode: bool, musicapp_catalog: bool) -> Self {
+        #[cfg(feature = "real")]
+        if !mock_flag {
+            return Self::real(Credentials::default(), offline_mode, musicapp_catalog);
+        }
+        let _ = (mock_flag, offline_mode, musicapp_catalog);
         Self::mock()
     }
 
@@ -88,6 +476,12 @@ impl Backend {
         #[cfg(feature = "real")]
         if self.apple.is_some() {
             return lyra_apple::AppleMusic::fetch_developer_token();
+        }
+        #[cfg(target_os = "macos")]
+        if !self.mock {
+            return Err(lyra_core::Error::Other(
+                lyra_musickit::DEV_TOKEN_REQUIRED_MSG.into(),
+            ));
         }
         Ok(if self.mock {
             "mock".into()

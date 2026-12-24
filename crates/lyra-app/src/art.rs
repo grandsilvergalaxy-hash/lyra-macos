@@ -1504,7 +1504,13 @@ fn fetch_inner(
     if offline_mode {
         return None;
     }
-    let bytes = fetch_http_bytes(artwork_agent(), url, is_safe_https_url)?;
+    let bytes = if cfg!(target_os = "macos")
+        && url.trim().to_ascii_lowercase().starts_with("musickit://artwork/")
+    {
+        be.catalog.image(url).ok()?
+    } else {
+        fetch_http_bytes(artwork_agent(), url, is_safe_https_url)?
+    };
     let again = disk.map(|c| reload(c.entry_path(template, side)));
     let decoded = decode_with_options(&bytes, side, compute_palette, again)?;
     if let Some(cache) = disk {

@@ -253,7 +253,8 @@ impl Lyra {
             "lossless status",
             |be| {
                 let status = be.playback.lossless_status();
-                let missing = !be.mock
+                let missing = cfg!(target_os = "linux")
+                    && !be.mock
                     && status.as_ref().is_ok_and(|l| l.available && !l.active)
                     && !crate::setup::installed();
                 (status, missing)
@@ -682,6 +683,7 @@ impl Lyra {
     /// library in, once, when no library session is stored.
     pub(super) fn maybe_auto_link(&mut self) {
         if self.be.mock
+            || cfg!(target_os = "macos")
             || self.offline_mode
             || !self.settings.restored
             || self.settings.auto_link_tried
@@ -747,7 +749,69 @@ impl Lyra {
         );
     }
 
-    pub(super) fn restore_account(&mut self) {
+    pub fn restore_account(&mut self) {
+        #[cfg(target_os = "macos")]
+        if !self.be.mock {
+            let epoch = self.settings.account_epoch;
+            self.spawn(
+                "musickit auth",
+                |_be| {
+                    let status = match lyra_musickit::auth_status() {
+                        lyra_musickit::AuthStatus::NotDetermined => lyra_musickit::authorize(),
+                        other => other,
+                    };
+                    let sub = if status == lyra_musickit::AuthStatus::Authorized {
+                        lyra_musickit::subscription_status().ok()
+                    } else {
+                        None
+                    };
+                    (status, sub)
+                },
+                move |s, (status, sub)| {
+                    if epoch != s.settings.account_epoch {
+                        return false;
+                    }
+                    s.settings.restored = true;
+                    match (status, sub) {
+                        (lyra_musickit::AuthStatus::Authorized, Some(sub))
+                            if sub.can_play_catalog =>
+                        {
+                            s.settings.account = AccountUi::SignedIn {
+                                storefront: "MusicKit".into(),
+                            };
+                            s.settings.session_notice = None;
+                            s.reload_for_account();
+                        }
+                        (lyra_musickit::AuthStatus::Authorized, Some(_)) => {
+                            s.settings.account = AccountUi::SignedIn {
+                                storefront: "MusicKit (no subscription)".into(),
+                            };
+                            s.settings.session_notice = Some(
+                                "Apple Music subscription not active; playback may be limited."
+                                    .into(),
+                            );
+                            s.reload_for_account();
+                        }
+                        (lyra_musickit::AuthStatus::Authorized, None) => {
+                            s.settings.account = AccountUi::SignedIn {
+                                storefront: "MusicKit".into(),
+                            };
+                            s.reload_for_account();
+                        }
+                        (other, _) => {
+                            s.settings.account = AccountUi::SignedOut;
+                            s.settings.session_notice = Some(format!(
+                                "MusicKit authorization: {}. Grant Media & Apple Music access in System Settings.",
+                                other.label()
+                            ));
+                        }
+                    }
+                    s.refresh_lossless();
+                    true
+                },
+            );
+            return;
+        }
         let epoch = self.settings.account_epoch;
         let offline = self.offline_mode;
         self.spawn(

@@ -237,6 +237,7 @@ pub struct Lyra {
     pub downloads: downloads::State,
     pub media_cache_gib: u32,
     pub offline_mode: bool,
+    pub musicapp_catalog: bool,
     pub clock: f64,
 
     pub page: Page,
@@ -621,6 +622,7 @@ impl Lyra {
             downloads: downloads::State::default(),
             media_cache_gib: saved.media_cache_gib,
             offline_mode: saved.offline_mode,
+            musicapp_catalog: saved.musicapp_catalog,
             clock: 0.0,
             page: saved.page.clone(),
             expanded_shelf: None,
@@ -1299,6 +1301,23 @@ impl Lyra {
             until: self.clock + 2.6,
             action: None,
         });
+    }
+
+    pub fn toggle_musicapp_catalog(&mut self) {
+        self.musicapp_catalog = !self.musicapp_catalog;
+        let enabled = self.musicapp_catalog;
+        self.be.set_musicapp_catalog(enabled);
+        self.search_cache.clear();
+        if enabled {
+            self.show_info_toast(
+                "Experimental Music.app catalog enabled — search uses public iTunes APIs; playlists & custom catalog queues are unsupported.",
+            );
+        } else {
+            self.show_info_toast(
+                "Experimental Music.app catalog disabled — MusicKit library-only mode active.",
+            );
+        }
+        self.save_soon();
     }
 
     pub fn show_error_toast(&mut self, text: impl Into<String>) {

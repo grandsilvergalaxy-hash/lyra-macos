@@ -4,14 +4,23 @@
 
 pub mod automix;
 mod decode;
+#[cfg(target_os = "linux")]
+mod devices;
+#[cfg(not(target_os = "linux"))]
+#[path = "devices_stub.rs"]
 mod devices;
 mod eac3;
 mod eq;
 mod limiter;
 pub mod loudness;
 pub mod mixer;
+#[cfg(target_os = "linux")]
+mod output;
+#[cfg(not(target_os = "linux"))]
+#[path = "output_stub.rs"]
 mod output;
 mod overlap;
+#[cfg(target_os = "linux")]
 mod rates;
 pub mod sing_along;
 mod volume;
@@ -116,6 +125,7 @@ pub enum Error {
     Eac3(String),
     #[error("unsupported source: {0}")]
     Source(&'static str),
+    #[cfg(target_os = "linux")]
     #[error("PipeWire: {0}")]
     PipeWire(#[from] pipewire::Error),
     #[error("output: {0}")]
@@ -386,6 +396,7 @@ struct Controls {
     /// The rate `submitted` counts at.
     rate: AtomicU32,
     /// PipeWire main-loop wakeup channel for instant control response (stop/pause/volume/EQ).
+    #[cfg(target_os = "linux")]
     wake_tx: Mutex<Option<pipewire::channel::Sender<()>>>,
     /// Active decode thread, unparked on resume/stop/queue changes instead of waiting out a park timeout.
     decode_thread: Mutex<Option<thread::Thread>>,
@@ -439,12 +450,14 @@ impl Controls {
             has_next: AtomicBool::new(false),
             next_track: Mutex::new(None),
             rate: AtomicU32::new(format.rate),
+            #[cfg(target_os = "linux")]
             wake_tx: Mutex::new(None),
             decode_thread: Mutex::new(None),
         }
     }
 
     pub(crate) fn wake(&self) {
+        #[cfg(target_os = "linux")]
         if let Some(tx) = lock(&self.wake_tx).as_ref() {
             let _ = tx.send(());
         }

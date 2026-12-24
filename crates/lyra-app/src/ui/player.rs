@@ -1312,6 +1312,25 @@ pub(super) fn volume_slider(
     fill_color: Color,
     dark: bool,
 ) -> El {
+    // macOS MusicKit's ApplicationMusicPlayer has no supported per-player volume API;
+    // do not render an interactive slider that appears to work but does nothing.
+    // When experimental Music.app playback is active, allow the slider because
+    // `Music.app`'s `sound volume` is genuinely app-specific.
+    if cfg!(target_os = "macos") && !s.be.mock && !s.be.musicapp_playback_active() {
+        return row()
+            .key("volume")
+            .gap(6.0)
+            .center_y()
+            .child(ic(&icons::VOLUME, 14.0, icon_color.alpha(0.45)))
+            .child(
+                el().key("vol-hit")
+                    .h(20.0)
+                    .center_y()
+                    .role("note")
+                    .label("System volume (ApplicationMusicPlayer has no per-player volume API on macOS; use macOS volume controls)")
+                    .child(kit::label("System vol", theme::SMALL, icon_color.alpha(0.55))),
+            );
+    }
     let v = s.volume;
     let icon_ = if v < 0.5 {
         &icons::VOLUME_LOW
@@ -1337,7 +1356,11 @@ pub(super) fn volume_slider(
                 .center_y()
                 .hover_group()
                 .role("slider")
-                .label("Volume")
+                .label(if s.be.musicapp_playback_active() {
+                    "Music.app volume (app-specific)"
+                } else {
+                    "Volume"
+                })
                 .range_value((v * 100.0) as f64, 0.0, 100.0)
                 .focusable(true)
                 .on_step(|s: &mut Lyra, delta: i32, _tx: &mut rune::Tx| {

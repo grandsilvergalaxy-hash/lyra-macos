@@ -11,6 +11,10 @@
 #![warn(clippy::undocumented_unsafe_blocks)]
 
 mod account;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod android;
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[path = "android_stub.rs"]
 mod android;
 mod ffi;
 mod paths;
